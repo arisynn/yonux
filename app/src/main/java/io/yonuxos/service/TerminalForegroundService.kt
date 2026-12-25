@@ -55,6 +55,7 @@ class TerminalForegroundService : Service() {
         private set
     private var x11Bound = false
     private var pendingX11Start: JSONObject? = null
+    private var x11ClientProcess: java.lang.Process? = null
 
     private val x11Connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -65,12 +66,14 @@ class TerminalForegroundService : Service() {
                 val tmpDir = File(PackManagerBridge.prefixDir(this@TerminalForegroundService), "tmp")
                 val gpu = pending.optString("gpu", "auto")
                 val dpi = pending.optInt("dpi", 240)
+                val cmd = pending.optString("cmd", "openbox")
                 val ok = runCatching {
                     x11Service?.startServer(tmpDir.absolutePath, 0, 1280, 720, dpi, gpu) ?: false
                 }.getOrDefault(false)
                 if (ok) {
                     onX11StateChanged?.invoke(true, "X11 :0")
                     launchLorieX11Activity()
+                    spawnX11ClientAsync(cmd)
                     updateNotification()
                 }
             }
@@ -79,6 +82,7 @@ class TerminalForegroundService : Service() {
         override fun onServiceDisconnected(name: ComponentName?) {
             x11Service = null
             x11Bound = false
+            stopX11ClientProcess()
             onX11StateChanged?.invoke(false, "")
             updateNotification()
         }
@@ -230,6 +234,80 @@ class TerminalForegroundService : Service() {
         }
     }
 
+    private fun spawnX11ClientAsync(cmd: String) {
+        val trimmed = cmd.trim()
+        if (trimmed.isEmpty() || trimmed.equals("none", ignoreCase = true)) return
+        stopX11ClientProcess()
+
+        Thread({
+            runCatching {
+                val prefix = PackManagerBridge.prefixDir(this)
+                val home = PackManagerBridge.homeDir(this)
+                val tmpDir = File(prefix, "tmp")
+                val x0Sock = File(tmpDir, ".X11-unix/X0")
+
+                val waitUntil = System.currentTimeMillis() + 3000L
+                while (System.currentTimeMillis() < waitUntil && !x0Sock.exists()) {
+                    Thread.sleep(60)
+                }
+
+                val gpuEnv = mutableMapOf<String, String>()
+                runCatching {
+                    val statusRaw = x11Service?.statusJson
+                    if (!statusRaw.isNullOrBlank()) {
+                        val envObj = JSONObject(statusRaw).optJSONObject("env")
+                        if (envObj != null) {
+                            val keys = envObj.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                gpuEnv[k] = envObj.optString(k)
+                            }
+                        }
+                    }
+                }
+
+                val bash = File(prefix, "bin/bash")
+                val shell = if (bash.canExecute()) bash.absolutePath else "/system/bin/sh"
+                val pb = ProcessBuilder(shell, "-c", trimmed).directory(home)
+                val env = pb.environment()
+                env["PREFIX"] = prefix.absolutePath
+                env["GLIBC_PREFIX"] = "${prefix.absolutePath}/glibc"
+                env["HOME"] = home.absolutePath
+                env["TMPDIR"] = tmpDir.absolutePath
+                env["XDG_RUNTIME_DIR"] = File(tmpDir, "runtime").absolutePath
+                env["DISPLAY"] = ":0"
+                env["PULSE_SERVER"] = "unix:${tmpDir.absolutePath}/pulse.sock"
+                env["PATH"] = "${prefix.absolutePath}/bin:${prefix.absolutePath}/glibc/bin:/system/bin"
+                env.remove("LD_PRELOAD")
+                env.putAll(gpuEnv)
+                pb.redirectErrorStream(true)
+
+                val proc = pb.start()
+                x11ClientProcess = proc
+                proc.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { android.util.Log.i(TAG, "[X11Client] $it") }
+                }
+            }.onFailure { err ->
+                android.util.Log.w(TAG, "Failed spawning X11 client '$trimmed': ${err.message}")
+            }
+        }, "YonuxX11Client").apply { isDaemon = true; start() }
+    }
+
+    private fun stopX11ClientProcess() {
+        val proc = x11ClientProcess ?: return
+        x11ClientProcess = null
+        runCatching {
+            proc.destroy()
+            val deadline = System.currentTimeMillis() + 800L
+            while (proc.isAlive && System.currentTimeMillis() < deadline) {
+                Thread.sleep(40)
+            }
+            if (proc.isAlive) {
+                proc.destroyForcibly()
+            }
+        }
+    }
+
     fun startX11(cmd: String = "openbox", gpuTier: String = "auto", dpi: Int = 240): JSONObject {
         val req = JSONObject().apply {
             put("cmd", cmd)
@@ -244,10 +322,11 @@ class TerminalForegroundService : Service() {
             if (ok) {
                 onX11StateChanged?.invoke(true, "X11 :0")
                 launchLorieX11Activity()
+                spawnX11ClientAsync(cmd)
             }
             JSONObject().apply {
                 put("ok", ok)
-                put("message", if (ok) "Yonux X11 :0 active ($gpuTier)" else "Failed starting X11 :0")
+                put("message", if (ok) "Yonux X11 :0 active ($gpuTier, cmd=$cmd)" else "Failed starting X11 :0")
                 put("exit_code", if (ok) 0 else 1)
             }
         } else {
@@ -257,13 +336,14 @@ class TerminalForegroundService : Service() {
             x11Bound = bindService(intent, x11Connection, flags)
             JSONObject().apply {
                 put("ok", x11Bound)
-                put("message", if (x11Bound) "Launching isolated :x11 process (DISPLAY=:0, gpu=$gpuTier)" else "bindService(:x11) failed")
+                put("message", if (x11Bound) "Launching isolated :x11 process (DISPLAY=:0, gpu=$gpuTier, cmd=$cmd)" else "bindService(:x11) failed")
                 put("exit_code", if (x11Bound) 0 else 1)
             }
         }
     }
 
     fun stopX11(): JSONObject {
+        stopX11ClientProcess()
         runCatching {
             sendBroadcast(Intent("com.termux.x11.ACTION_STOP").setPackage(packageName))
         }
@@ -285,6 +365,14 @@ class TerminalForegroundService : Service() {
         }
     }
 
+    private fun parseHostPort(raw: String): Pair<String, Int>? {
+        val idx = raw.lastIndexOf(':')
+        if (idx <= 0 || idx >= raw.length - 1) return null
+        val host = raw.substring(0, idx).trim()
+        val port = raw.substring(idx + 1).trim().toIntOrNull() ?: return null
+        return host to port
+    }
+
     private fun handleControlCommand(req: JSONObject): JSONObject {
         return when (req.optString("action")) {
             "START_X11" -> startX11(
@@ -302,12 +390,69 @@ class TerminalForegroundService : Service() {
                     put("exit_code", 0)
                 }
             }
+            "PAIR_SHELL2000" -> {
+                val hp = parseHostPort(req.optString("cmd"))
+                val code = req.optString("extra")
+                if (hp == null || code.isBlank()) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("message", "Usage: as-shell --pair <host:port> <6-digit-code>")
+                        put("exit_code", 2)
+                    }
+                } else {
+                    val cert = io.yonuxos.shell2000.AdbTlsBridge.certFile(this)
+                    val key = io.yonuxos.shell2000.AdbTlsBridge.keyFile(this)
+                    val resRaw = io.yonuxos.shell2000.AdbTlsBridge.nativePairWirelessAdb(
+                        hp.first, hp.second, code, cert.absolutePath, key.absolutePath
+                    )
+                    val resObj = runCatching { JSONObject(resRaw) }.getOrDefault(JSONObject())
+                    val ok = resObj.optBoolean("ok", false)
+                    JSONObject().apply {
+                        put("ok", ok)
+                        put("message", if (ok) "Paired Wireless ADB TLS 1.3 (${hp.first}:${hp.second})" else resObj.optString("error", resRaw))
+                        put("exit_code", if (ok) 0 else 1)
+                    }
+                }
+            }
+            "BOOTSTRAP_SHELL2000" -> {
+                val hp = parseHostPort(req.optString("cmd"))
+                if (hp == null) {
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("message", "Usage: as-shell --bootstrap <host:port>")
+                        put("exit_code", 2)
+                    }
+                } else {
+                    val cert = io.yonuxos.shell2000.AdbTlsBridge.certFile(this)
+                    val key = io.yonuxos.shell2000.AdbTlsBridge.keyFile(this)
+                    val launchCmd = io.yonuxos.shell2000.AdbTlsBridge.buildDaemonLaunchCommand(
+                        applicationInfo.sourceDir,
+                        android.os.Process.myUid()
+                    )
+                    val resRaw = io.yonuxos.shell2000.AdbTlsBridge.nativeExecAdbShell(
+                        hp.first, hp.second, cert.absolutePath, key.absolutePath, launchCmd
+                    )
+                    val resObj = runCatching { JSONObject(resRaw) }.getOrDefault(JSONObject())
+                    val ok = resObj.optBoolean("ok", false)
+                    if (ok) {
+                        getSharedPreferences(io.yonuxos.shell2000.Shell2000BootReceiver.PREFS_NAME, MODE_PRIVATE)
+                            .edit()
+                            .putBoolean(io.yonuxos.shell2000.Shell2000BootReceiver.KEY_AUTO_REBOOTSTRAP, true)
+                            .apply()
+                    }
+                    JSONObject().apply {
+                        put("ok", ok)
+                        put("message", if (ok) "Bootstrapped UID 2000 Binder server (auto-rebootstrap enabled)" else resObj.optString("error", resRaw))
+                        put("exit_code", if (ok) 0 else 1)
+                    }
+                }
+            }
             "EXEC_SHELL2000" -> {
                 val daemon = Shell2000BinderProvider.currentService
                 if (daemon == null) {
                     JSONObject().apply {
                         put("ok", false)
-                        put("message", "UID 2000 daemon not active (connect via Shizuku or Wireless ADB pairing)")
+                        put("message", "UID 2000 daemon not active (run: as-shell --pair <host:port> <code> && as-shell --bootstrap <host:port>)")
                         put("exit_code", 1)
                     }
                 } else {

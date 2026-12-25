@@ -136,3 +136,81 @@ pub extern "system" fn Java_io_yonuxos_shell2000_AdbTlsBridge_nativeSpake2Init(
     };
     new_jstring(&env, &json)
 }
+
+/// JNI: io.yonuxos.shell2000.AdbTlsBridge.nativePairWirelessAdb(host, port, pairingCode, certPath, keyPath): String (JSON)
+#[no_mangle]
+pub extern "system" fn Java_io_yonuxos_shell2000_AdbTlsBridge_nativePairWirelessAdb(
+    mut env: JNIEnv,
+    _class: JClass,
+    host: JString,
+    port: jint,
+    pairing_code: JString,
+    cert_path: JString,
+    key_path: JString,
+) -> jstring {
+    let result = (|| -> Result<String, String> {
+        let h = get_str(&mut env, &host)?;
+        let code = get_str(&mut env, &pairing_code)?;
+        let cert = get_str(&mut env, &cert_path)?;
+        let key = get_str(&mut env, &key_path)?;
+        let addr: std::net::SocketAddr = format!("{h}:{port}")
+            .parse()
+            .map_err(|e| format!("invalid address {h}:{port}: {e}"))?;
+        let peer_info = adb_tls::AdbTlsClient::pair_with_identity(
+            addr,
+            &code,
+            Path::new(&cert),
+            Path::new(&key),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "peer_info_len": peer_info.len(),
+        })
+        .to_string())
+    })();
+    let json = match result {
+        Ok(ok) => ok,
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    };
+    new_jstring(&env, &json)
+}
+
+/// JNI: io.yonuxos.shell2000.AdbTlsBridge.nativeExecAdbShell(host, port, certPath, keyPath, command): String (JSON)
+#[no_mangle]
+pub extern "system" fn Java_io_yonuxos_shell2000_AdbTlsBridge_nativeExecAdbShell(
+    mut env: JNIEnv,
+    _class: JClass,
+    host: JString,
+    port: jint,
+    cert_path: JString,
+    key_path: JString,
+    command: JString,
+) -> jstring {
+    let result = (|| -> Result<String, String> {
+        let h = get_str(&mut env, &host)?;
+        let cert = get_str(&mut env, &cert_path)?;
+        let key = get_str(&mut env, &key_path)?;
+        let cmd = get_str(&mut env, &command)?;
+        let addr: std::net::SocketAddr = format!("{h}:{port}")
+            .parse()
+            .map_err(|e| format!("invalid address {h}:{port}: {e}"))?;
+        let output = adb_tls::AdbTlsClient::connect_with_identity_and_exec(
+            addr,
+            Path::new(&cert),
+            Path::new(&key),
+            &cmd,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "output": output,
+        })
+        .to_string())
+    })();
+    let json = match result {
+        Ok(ok) => ok,
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    };
+    new_jstring(&env, &json)
+}

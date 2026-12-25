@@ -14,7 +14,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-ZIPALIGN="/opt/android-sdk/build-tools/35.0.0/zipalign"
+ZIPALIGN="${ANDROID_HOME:-/opt/android-sdk}/build-tools/35.0.0/zipalign"
 HOST_TERMCTL="${ROOT_DIR}/rust-core/target/release/termctl"
 TMP_DIR="$(mktemp -d /tmp/yonux_apk_audit.XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT

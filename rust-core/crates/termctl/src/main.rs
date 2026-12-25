@@ -97,20 +97,20 @@ fn run_extract_pkg(args: &[String]) -> i32 {
 
 fn print_help() {
     println!(
-        "Yonux Control CLI (yonuxctl / termctl v0.2.0)\n\
+        "Yonux Control CLI (yonuxctl / termctl v0.3.0)\n\
          Subcommands / symlinks:\n\
          \x20 yonux-pkg <update|search|info|install> [pkg...]\n\
          \x20 relocate <dir>\n\
          \x20 extract-pkg <pkg.tar.xz|zst> <prefix_dir> [--no-16kb]\n\
          \x20 x11-start [--gpu=auto|turnip|vkproxy|virgl|software] [--dpi=N] [wm/app]\n\
          \x20 x11-stop\n\
-         \x20 pack-ctl <keygen|sign|verify|install|status> ...\n\
+         \x20 pack-ctl <fetch|keygen|sign|verify|install|status> ...\n\
          \x20 gpu-driver <inspect|install|list> ...\n\
          \x20 perf-run <command> [args...]\n\
          \x20 grun <glibc-binary> [args...]\n\
          \x20 run-x64 [--profile=fast|compat] <x86_64-binary> [args...]\n\
          \x20 fake-root <command> [args...]\n\
-         \x20 as-shell <android-shell-cmd>\n\
+         \x20 as-shell [--pair <host:port> <code> | --bootstrap <host:port> | <cmd>]\n\
          \x20 fix-phantom-killer"
     );
 }

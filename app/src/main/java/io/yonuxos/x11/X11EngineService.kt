@@ -22,7 +22,9 @@ class X11EngineService : Service() {
     private var serverRunning = false
     private var currentDisplay = 0
     private var currentGpuTier = "auto"
+    private var customAdrenoDriverLoaded = false
     private var lastClipboardFromAndroid: String = ""
+    private var xorgProcess: java.lang.Process? = null
     private var pulseProcess: java.lang.Process? = null
 
     private val binder = object : IX11EngineService.Stub() {
@@ -36,43 +38,34 @@ class X11EngineService : Service() {
         ): Boolean {
             currentDisplay = displayNum
             currentGpuTier = gpuTier
-            val ok = XlorieNative.nativeStartServer(socketDir, displayNum, width, height, dpi)
+            val ok = startRealLorieXorg(socketDir, displayNum)
             serverRunning = ok
             if (ok) {
-                val tid = XlorieNative.nativeGetRenderTid()
-                AdpfNative.nativeStartSession(tid, 8_333_333L) // 120 Hz target budget
+                AdpfNative.nativeStartSession(Process.myTid(), 8_333_333L) // 120 Hz target budget
+                tryLoadCustomAdrenoDriver()
                 startPulseAudioIfPresent()
             }
             return ok
         }
 
         override fun attachSurface(surface: Surface?, width: Int, height: Int, refreshRate: Float) {
-            XlorieNative.nativeAttachSurface(surface, width, height)
             if (refreshRate > 1f) {
                 val targetNs = (1_000_000_000f / refreshRate).toLong()
                 AdpfNative.nativeReportWorkDuration(targetNs)
             }
         }
 
-        override fun detachSurface() {
-            XlorieNative.nativeDetachSurface()
-        }
+        override fun detachSurface() {}
 
         override fun resizeDisplay(width: Int, height: Int, dpi: Int) {
             Log.i(TAG, "Resize X11 display :$currentDisplay -> ${width}x${height} @ ${dpi}dpi")
         }
 
-        override fun sendPointerEvent(x: Int, y: Int, button: Int, down: Boolean, relative: Boolean) {
-            // Forwarded to Xlorie input queue once libXlorie DDX is attached.
-        }
+        override fun sendPointerEvent(x: Int, y: Int, button: Int, down: Boolean, relative: Boolean) {}
 
-        override fun sendScrollEvent(dx: Float, dy: Float) {
-            // Forwarded to Xlorie wheel queue.
-        }
+        override fun sendScrollEvent(dx: Float, dy: Float) {}
 
-        override fun sendKeyEvent(keyCode: Int, down: Boolean) {
-            // Forwarded to Xlorie xkb queue.
-        }
+        override fun sendKeyEvent(keyCode: Int, down: Boolean) {}
 
         override fun syncClipboardFromAndroid(text: String) {
             lastClipboardFromAndroid = text
@@ -99,12 +92,13 @@ class X11EngineService : Service() {
                 currentGpuTier
             )
             return JSONObject().apply {
-                put("running", serverRunning)
+                put("running", serverRunning && (xorgProcess?.isAlive == true))
                 put("pid", Process.myPid())
                 put("display", ":$currentDisplay")
                 put("gpuTier", selection.tier.id)
                 put("gpuLabel", selection.tier.label)
                 put("gpuReason", selection.reason)
+                put("customAdrenoLoaded", customAdrenoDriverLoaded)
                 put("env", JSONObject(selection.env))
                 put("clipboardLen", lastClipboardFromAndroid.length)
             }.toString()
@@ -114,14 +108,102 @@ class X11EngineService : Service() {
 
         override fun shutdownAndExit() {
             Log.i(TAG, "Shutting down isolated :x11 process pid=${Process.myPid()}")
+            runCatching { xorgProcess?.destroyForcibly() }
+            xorgProcess = null
             runCatching { pulseProcess?.destroyForcibly() }
             pulseProcess = null
             AdpfNative.nativeCloseSession()
-            XlorieNative.nativeShutdown()
             serverRunning = false
             // Hard exit dedicated :x11 process so Linux kernel reclaims 100.0% RAM & GPU contexts.
             Process.killProcess(Process.myPid())
         }
+    }
+
+    /**
+     * Spawns the real `termux-x11` Xorg DDX server (`com.termux.x11.CmdEntryPoint`) using
+     * `/system/bin/app_process` with our APK as `CLASSPATH`. `CmdEntryPoint` loads `libXlorie.so`,
+     * binds `$TMPDIR/.X11-unix/X<displayNum>`, and broadcasts its `ICmdEntryInterface` binder
+     * straight to `LorieApp.Receiver` inside this same `:x11` process.
+     */
+    private fun startRealLorieXorg(socketDir: String, displayNum: Int): Boolean {
+        if (xorgProcess?.isAlive == true) return true
+
+        val x11UnixDir = File(socketDir, ".X11-unix").apply { mkdirs() }
+        val staleSock = File(x11UnixDir, "X$displayNum")
+        if (staleSock.exists()) {
+            runCatching { staleSock.delete() }
+        }
+
+        val apkPath = applicationInfo.sourceDir
+        val nativeDir = applicationInfo.nativeLibraryDir
+        val prefix = PackManagerBridge.prefixDir(this)
+        val xkbRoot = File(prefix, "share/X11/xkb")
+        val appProcess = listOf("/system/bin/app_process64", "/system/bin/app_process")
+            .firstOrNull { File(it).canExecute() } ?: "/system/bin/app_process"
+
+        return runCatching {
+            val pb = ProcessBuilder(
+                appProcess,
+                "/",
+                "com.termux.x11.CmdEntryPoint",
+                ":$displayNum"
+            )
+            val env = pb.environment()
+            env["CLASSPATH"] = apkPath
+            env["TMPDIR"] = socketDir
+            env["LD_LIBRARY_PATH"] = nativeDir
+            env["PREFIX"] = prefix.absolutePath
+            if (xkbRoot.isDirectory) {
+                env["XKB_CONFIG_ROOT"] = xkbRoot.absolutePath
+            }
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            xorgProcess = proc
+
+            // Drain Xorg stdout/stderr to logcat without blocking the server.
+            Thread({
+                runCatching {
+                    proc.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { Log.i(TAG, "[Xlorie] $it") }
+                    }
+                }
+            }, "YonuxXlorieLog").apply { isDaemon = true; start() }
+
+            // Wait briefly for socket creation or early failure.
+            val deadline = System.currentTimeMillis() + 2500L
+            while (System.currentTimeMillis() < deadline) {
+                if (!proc.isAlive) {
+                    Log.e(TAG, "CmdEntryPoint exited early with code=${proc.exitValue()}")
+                    return@runCatching false
+                }
+                if (staleSock.exists()) {
+                    Log.i(TAG, "Real Xorg Lorie listening at ${staleSock.absolutePath}")
+                    return@runCatching true
+                }
+                Thread.sleep(50)
+            }
+            proc.isAlive
+        }.getOrElse { err ->
+            Log.e(TAG, "Failed spawning real CmdEntryPoint Xorg server", err)
+            false
+        }
+    }
+
+    private fun tryLoadCustomAdrenoDriver() {
+        val prefix = PackManagerBridge.prefixDir(this)
+        val drvRoot = File(prefix, "drivers/bionic-adrenotools")
+        if (!drvRoot.isDirectory) return
+        val soFile = drvRoot.walkTopDown().firstOrNull { it.isFile && it.name.endsWith(".so") } ?: return
+        val tmpLibDir = File(cacheDir, "adrenotools_tmp").apply { mkdirs() }
+        customAdrenoDriverLoaded = runCatching {
+            VkProxyNative.nativeLoadCustomAdrenoDriver(
+                tmpLibDir.absolutePath,
+                applicationInfo.nativeLibraryDir,
+                soFile.parentFile?.absolutePath ?: drvRoot.absolutePath,
+                soFile.name
+            )
+        }.getOrDefault(false)
+        Log.i(TAG, "Custom AdrenoTools driver ${soFile.name}: loaded=$customAdrenoDriverLoaded")
     }
 
     private fun startPulseAudioIfPresent() {

@@ -68,16 +68,41 @@ class TermShellBinderServiceImpl(
  * Entry point invoked by `app_process` under UID 2000 (`u:r:shell:s0`).
  */
 object TermShellBinderServer {
+    @Suppress("DEPRECATION")
     @JvmStatic
     fun main(args: Array<String>) {
         val expectedUid = args.firstOrNull()?.toIntOrNull()
             ?: error("Usage: TermShellBinderServer <expectedAppUid>")
-        val service = TermShellBinderServiceImpl(expectedUid)
-        // Publish binder reference to Yonux's ContentProvider via framework service manager/call.
-        android.util.Log.i("YonuxShell2000", "UID ${android.os.Process.myUid()} binder server ready for appUid=$expectedUid")
         android.os.Looper.prepareMainLooper()
-        // Keep strong ref alive while serving Binder IPC.
+        val service = TermShellBinderServiceImpl(expectedUid)
+        val published = publishBinderToProvider(service.asBinder())
+        android.util.Log.i(
+            "YonuxShell2000",
+            "UID ${android.os.Process.myUid()} binder server ready for appUid=$expectedUid (published=$published)"
+        )
         check(service.asBinder() != null)
         android.os.Looper.loop()
+    }
+
+    private fun publishBinderToProvider(binder: android.os.IBinder): Boolean {
+        return runCatching {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val systemMain = atClass.getMethod("systemMain").invoke(null)
+            val ctx = atClass.getMethod("getSystemContext").invoke(systemMain) as android.content.Context
+            val extras = android.os.Bundle().apply {
+                putBinder(Shell2000BinderProvider.KEY_BINDER, binder)
+            }
+            val uri = android.net.Uri.parse("content://${Shell2000BinderProvider.AUTHORITY}")
+            val reply = ctx.contentResolver.call(
+                uri,
+                Shell2000BinderProvider.METHOD_SET_BINDER,
+                null,
+                extras
+            )
+            reply?.getBoolean("ok", false) == true
+        }.getOrElse { err ->
+            android.util.Log.w("YonuxShell2000", "Could not publish binder to ContentProvider: ${err.message}")
+            false
+        }
     }
 }

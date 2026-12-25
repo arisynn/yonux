@@ -1,0 +1,89 @@
+name: Yonux CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  rust-and-shims:
+    name: Rust Core & Pure C Shims (16KB ELF Audit)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native cross-compilation toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils zstd patchelf
+
+      - name: Setup Rust toolchain (host + aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Run Rust workspace unit tests
+        run: cargo test --manifest-path rust-core/Cargo.toml --workspace
+
+      - name: Run pure-C shim host tests & ARM64 16KB ELF alignment audit
+        run: ./scripts/test-native-shims.sh
+
+  android-apk-and-16kb:
+    name: Android Dual-Flavor Build & 16KB Audit
+    runs-on: ubuntu-24.04
+    needs: rust-and-shims
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Rust (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install Android NDK r28 & CMake 3.22.1
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.0.13004108" "cmake;3.22.1"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
+
+      - name: Cross-compile rust-core for Android arm64-v8a
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/28.0.13004108"
+          ./scripts/build-rust-android.sh
+
+      - name: Generate ephemeral CI bootstrap placeholder for compile check
+        run: |
+          mkdir -p secrets app/src/main/assets/bootstrap /tmp/ci_boot/bin
+          ./rust-core/target/release/termctl pack-ctl keygen secrets/yonux_pack_pubkey.hex secrets/yonux_pack_secret.key
+          cp rust-core/target/aarch64-linux-android/release/termctl /tmp/ci_boot/bin/termctl
+          tar -C /tmp/ci_boot -cf - . | zstd -3 -o app/src/main/assets/bootstrap/bootstrap-tui-bionic.tar.zst
+          ./rust-core/target/release/termctl pack-ctl sign \
+            app/src/main/assets/bootstrap/bootstrap-tui-bionic.tar.zst \
+            bootstrap-tui-bionic ci-test secrets/yonux_pack_secret.key \
+            app/src/main/assets/bootstrap/bootstrap-tui-bionic.sig
+          cp secrets/yonux_pack_pubkey.hex app/src/main/assets/bootstrap/pubkey.hex
+
+      - name: Setup Gradle 8.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.8
+
+      - name: Run Kotlin unit tests & build sideloadApi28 + modernApi35 debug APKs
+        run: |
+          gradle testSideloadApi28DebugUnitTest assembleSideloadApi28Debug assembleModernApi35Debug --no-daemon
+
+      - name: Audit 16KB ELF alignment & zipalign -P 16
+        run: |
+          ./scripts/verify-16kb-alignment.sh app/build/outputs/apk/sideloadApi28/debug/app-sideloadApi28-debug.apk
+          ./scripts/verify-16kb-alignment.sh app/build/outputs/apk/modernApi35/debug/app-modernApi35-debug.apk

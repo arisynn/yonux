@@ -77,3 +77,10 @@ pub fn generate_adb_tls_identity() -> Result<(String, String), String> {
         .map_err(|e| e.to_string())?;
     Ok((ck.cert.pem(), ck.key_pair.serialize_pem()))
 }
+
+/// Generates a fresh self-signed X.509 client identity DER pair (`cert.der`, `key.pkcs8.der`).
+pub fn generate_adb_tls_identity_der() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let ck = rcgen::generate_simple_self_signed(vec!["io.yonuxos.adb".to_string()])
+        .map_err(|e| e.to_string())?;
+    Ok((ck.cert.der().to_vec(), ck.key_pair.serialize_der()))
+}

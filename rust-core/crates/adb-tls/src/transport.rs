@@ -141,11 +141,14 @@ impl ServerCertVerifier for AdbSelfSignedVerifier {
     }
 }
 
+#[allow(deprecated)]
 pub fn build_client_tls_config(
     client_cert_der: Option<CertificateDer<'static>>,
     client_key_der: Option<PrivateKeyDer<'static>>,
 ) -> Result<Arc<ClientConfig>, TransportError> {
-    let builder = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AdbSelfSignedVerifier));
 
@@ -156,14 +159,50 @@ pub fn build_client_tls_config(
     Ok(Arc::new(cfg))
 }
 
+#[allow(deprecated)]
 pub fn build_server_tls_config(
     cert_der: CertificateDer<'static>,
     key_der: PrivateKeyDer<'static>,
 ) -> Result<Arc<ServerConfig>, TransportError> {
-    let cfg = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)?;
     Ok(Arc::new(cfg))
+}
+
+pub fn load_or_create_client_identity(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), TransportError> {
+    if cert_path.exists() && key_path.exists() {
+        let cert_bytes = std::fs::read(cert_path)?;
+        let key_bytes = std::fs::read(key_path)?;
+        return Ok((
+            CertificateDer::from(cert_bytes),
+            PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(key_bytes)),
+        ));
+    }
+    if let Some(parent) = cert_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = key_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (cert_bytes, key_bytes) = crate::pairing::generate_adb_tls_identity_der()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    std::fs::write(cert_path, &cert_bytes)?;
+    std::fs::write(key_path, &key_bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok((
+        CertificateDer::from(cert_bytes),
+        PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(key_bytes)),
+    ))
 }
 
 pub fn write_adb_packet<W: Write>(w: &mut W, pkt: &AdbPacket) -> Result<(), TransportError> {
@@ -194,8 +233,34 @@ impl AdbTlsClient {
         pairing_code: &str,
         client_peer_info: &[u8],
     ) -> Result<Vec<u8>, TransportError> {
-        let tcp = TcpStream::connect(addr)?;
-        let cfg = build_client_tls_config(None, None)?;
+        Self::pair_over_tls_with_cert(addr, pairing_code, client_peer_info, None, None)
+    }
+
+    /// Pairs using persistent DER client identity files (creating them if absent).
+    pub fn pair_with_identity(
+        addr: SocketAddr,
+        pairing_code: &str,
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+    ) -> Result<Vec<u8>, TransportError> {
+        let (cert, key) = load_or_create_client_identity(cert_path, key_path)?;
+        let mut peer_info = Vec::with_capacity(1 + cert.as_ref().len());
+        peer_info.push(0x00); // ADB_RSA_PUB_KEY / cert peer info marker
+        peer_info.extend_from_slice(cert.as_ref());
+        Self::pair_over_tls_with_cert(addr, pairing_code, &peer_info, Some(cert), Some(key))
+    }
+
+    fn pair_over_tls_with_cert(
+        addr: SocketAddr,
+        pairing_code: &str,
+        client_peer_info: &[u8],
+        client_cert: Option<CertificateDer<'static>>,
+        client_key: Option<PrivateKeyDer<'static>>,
+    ) -> Result<Vec<u8>, TransportError> {
+        let tcp = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(10))?;
+        let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+        let cfg = build_client_tls_config(client_cert, client_key)?;
         let server_name = ServerName::try_from("localhost").unwrap().to_owned();
         let conn = ClientConnection::new(cfg, server_name)?;
         let mut tls = StreamOwned::new(conn, tcp);
@@ -215,8 +280,30 @@ impl AdbTlsClient {
 
     /// Connects over TLS 1.3, negotiates `CNXN`, executes `OPEN("shell:<cmd>")`, and reads output until `CLSE`.
     pub fn connect_and_exec_shell(addr: SocketAddr, command: &str) -> Result<String, TransportError> {
-        let tcp = TcpStream::connect(addr)?;
-        let cfg = build_client_tls_config(None, None)?;
+        Self::connect_with_cert_and_exec(addr, None, None, command)
+    }
+
+    /// Connects using persistent client cert/key DER files and runs `shell:<command>`.
+    pub fn connect_with_identity_and_exec(
+        addr: SocketAddr,
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+        command: &str,
+    ) -> Result<String, TransportError> {
+        let (cert, key) = load_or_create_client_identity(cert_path, key_path)?;
+        Self::connect_with_cert_and_exec(addr, Some(cert), Some(key), command)
+    }
+
+    fn connect_with_cert_and_exec(
+        addr: SocketAddr,
+        client_cert: Option<CertificateDer<'static>>,
+        client_key: Option<PrivateKeyDer<'static>>,
+        command: &str,
+    ) -> Result<String, TransportError> {
+        let tcp = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(10))?;
+        let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+        let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+        let cfg = build_client_tls_config(client_cert, client_key)?;
         let server_name = ServerName::try_from("localhost").unwrap().to_owned();
         let conn = ClientConnection::new(cfg, server_name)?;
         let mut tls = StreamOwned::new(conn, tcp);

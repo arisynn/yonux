@@ -46,8 +46,36 @@ pub fn run_x11_stop() -> i32 {
 
 pub fn run_as_shell(args: &[String]) -> i32 {
     if args.is_empty() {
-        eprintln!("Usage: as-shell <command> [args...]");
+        eprintln!("Usage:\n  as-shell <command> [args...]\n  as-shell --pair <host:port> <6-digit-code>\n  as-shell --bootstrap <host:port>");
         return 2;
+    }
+    if args[0] == "--pair" {
+        if args.len() < 3 {
+            eprintln!("Usage: as-shell --pair <host:port> <6-digit-code>");
+            return 2;
+        }
+        let req = ControlRequest {
+            action: "PAIR_SHELL2000".to_string(),
+            cmd: Some(args[1].clone()),
+            gpu: None,
+            dpi: None,
+            extra: Some(args[2].clone()),
+        };
+        return dispatch_ipc(&req);
+    }
+    if args[0] == "--bootstrap" {
+        if args.len() < 2 {
+            eprintln!("Usage: as-shell --bootstrap <host:port>");
+            return 2;
+        }
+        let req = ControlRequest {
+            action: "BOOTSTRAP_SHELL2000".to_string(),
+            cmd: Some(args[1].clone()),
+            gpu: None,
+            dpi: None,
+            extra: None,
+        };
+        return dispatch_ipc(&req);
     }
     let req = ControlRequest {
         action: "EXEC_SHELL2000".to_string(),
