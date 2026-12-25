@@ -90,25 +90,31 @@ echo "${LDD_OUT}" | head -n 2
 [[ "${LDD_OUT}" == *"ldd ("* ]]
 
 echo "=== QEMU Test 6: YONUXOS_MODE=1 + YONUX_FAKE_ROOT=1 (os-release, uname -a, /proc/self/attr/current, id) ==="
-YONUXOS_OUT=$(PREFIX="${QEMU_ROOT}/usr" GLIBC_PREFIX="${GLIBC_DIR}" \
+OS_REL_OUT=$(PREFIX="${QEMU_ROOT}/usr" GLIBC_PREFIX="${GLIBC_DIR}" YONUXOS_MODE=1 \
+  qemu-aarch64 "${LD_LINUX}" --library-path "${LIB_PATH}" \
+  --preload "${LIB_PATH}/libglibc_compat.so" \
+  "${GLIBC_DIR}/bin/cat" /etc/os-release)
+echo "${OS_REL_OUT}"
+[[ "${OS_REL_OUT}" == *'NAME="YonuxOS"'* ]]
+[[ "${OS_REL_OUT}" == *'VERSION_ID="0.2.1"'* ]]
+
+UNAME_YOS=$(PREFIX="${QEMU_ROOT}/usr" GLIBC_PREFIX="${GLIBC_DIR}" YONUXOS_MODE=1 \
+  qemu-aarch64 "${LD_LINUX}" --library-path "${LIB_PATH}" \
+  --preload "${LIB_PATH}/libglibc_compat.so" \
+  "${GLIBC_DIR}/bin/uname" -a)
+echo "uname -a -> ${UNAME_YOS}"
+[[ "${UNAME_YOS}" == *'-yonuxos'* ]]
+if echo "${UNAME_YOS}" | grep -qi "android"; then
+  echo "FAIL: uname -a still contains android: ${UNAME_YOS}" >&2
+  exit 1
+fi
+
+ID_YOS=$(PREFIX="${QEMU_ROOT}/usr" GLIBC_PREFIX="${GLIBC_DIR}" \
   YONUXOS_MODE=1 YONUX_FAKE_ROOT=1 FAKEROOT_STATE_FILE="${QEMU_ROOT}/usr/tmp/fr.state" \
   qemu-aarch64 "${LD_LINUX}" --library-path "${LIB_PATH}" \
   --preload "${LIB_PATH}/libfakeroot_state.so:${LIB_PATH}/libglibc_compat.so" \
-  "${GLIBC_DIR}/bin/bash" -c "
-    ${LD_LINUX} --library-path ${LIB_PATH} --preload ${LIB_PATH}/libglibc_compat.so ${GLIBC_DIR}/bin/cat /etc/os-release
-    echo '---UNAME---'
-    ${LD_LINUX} --library-path ${LIB_PATH} --preload ${LIB_PATH}/libglibc_compat.so ${GLIBC_DIR}/bin/uname -a
-    echo '---ID---'
-    ${LD_LINUX} --library-path ${LIB_PATH} --preload ${LIB_PATH}/libfakeroot_state.so:${LIB_PATH}/libglibc_compat.so ${GLIBC_DIR}/bin/id
-  ")
-echo "${YONUXOS_OUT}"
-[[ "${YONUXOS_OUT}" == *'NAME="YonuxOS"'* ]]
-[[ "${YONUXOS_OUT}" == *'-yonuxos'* ]]
-[[ "${YONUXOS_OUT}" == *'uid=0(root)'* ]]
-UNAME_LINE=$(echo "${YONUXOS_OUT}" | awk '/---UNAME---/{getline; print}')
-if echo "${UNAME_LINE}" | grep -qi "android"; then
-  echo "FAIL: uname -a still contains android: ${UNAME_LINE}" >&2
-  exit 1
-fi
+  "${GLIBC_DIR}/bin/id")
+echo "yonuxos --root id -> ${ID_YOS}"
+[[ "${ID_YOS}" == *'uid=0(root)'* && "${ID_YOS}" == *'gid=0(root)'* ]]
 
 echo "=== ALL 6 REAL ARM64 QEMU TESTS PASSED ==="
