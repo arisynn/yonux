@@ -38,6 +38,8 @@ present_wait_fence_triggered(void *param)
     present_vblank_ptr      vblank = param;
     ScreenPtr               screen = vblank->screen;
     present_screen_priv_ptr screen_priv = present_screen_priv(screen);
+    /* lorie: disarm, or miSyncTriggerFence()'s restart-scan re-fires this callback. */
+    present_fence_set_callback(vblank->wait_fence, NULL, NULL);
 
     screen_priv->re_execute(vblank);
 }

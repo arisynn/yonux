@@ -597,8 +597,8 @@ pcfReadFont(FontPtr pFont, FontFilePtr file,
 		glyphBytes < 0 ||
 		glyphBytes > sizebitmaps - (int)offsets[i]) {
 		pcfError("pcfReadFont(): bitmap offset/size out of bounds "
-			 "(offset %u, size %d, total %d)\n",
-			 offsets[i], glyphBytes, sizebitmaps);
+			 "(offset %lu, size %d, total %d)\n",
+			 (unsigned long) offsets[i], glyphBytes, sizebitmaps);
 		goto Bail;
 	    }
 	}

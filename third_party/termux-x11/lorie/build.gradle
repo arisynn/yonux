@@ -10,7 +10,7 @@ rootProject.subprojects.each { p -> if (p != project) project.evaluationDependsO
 def hostProjects = rootProject.subprojects.findAll { p ->
     p != project && p.plugins.hasPlugin('com.android.application') &&
     p.configurations.findByName('implementation')?.dependencies?.any {
-        it instanceof ProjectDependency && it.path == project.path
+        it instanceof ProjectDependency && it.dependencyProject.path == project.path
     }
 }
 if (hostProjects.isEmpty())
@@ -39,8 +39,8 @@ android {
         externalNativeBuild.cmake.arguments "-DLOADER=$projectDir/../shell-loader/src/main/c/loader.cpp", "-DAIDL_HEADERS=$aidlHeaders", "-DAPPLICATION_ID=$hostApplicationId", "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
     }
 
-    compileOptions.sourceCompatibility JavaVersion.VERSION_1_8
-    compileOptions.targetCompatibility JavaVersion.VERSION_1_8
+    compileOptions.sourceCompatibility JavaVersion.VERSION_17
+    compileOptions.targetCompatibility JavaVersion.VERSION_17
     externalNativeBuild.cmake.path "src/main/cpp/CMakeLists.txt"
     packagingOptions.jniLibs.useLegacyPackaging true
     buildFeatures.aidl true

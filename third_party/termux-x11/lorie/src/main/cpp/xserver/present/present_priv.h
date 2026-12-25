@@ -24,6 +24,7 @@
 #define _PRESENT_PRIV_H_
 
 #include "dix-config.h"
+#include <stdbool.h>
 #include <X11/X.h>
 #include "scrnintstr.h"
 #include "misc.h"
@@ -99,6 +100,9 @@ struct present_vblank {
     int                 efd;
 #endif /* DRI3 */
 };
+
+extern bool lorieConnectionAlive(int fd);
+extern volatile int conn_fd;
 
 typedef struct present_screen_priv present_screen_priv_rec, *present_screen_priv_ptr;
 typedef struct present_window_priv present_window_priv_rec, *present_window_priv_ptr;

@@ -616,6 +616,8 @@ present_execute(present_vblank_ptr vblank, uint64_t ust, uint64_t crtc_msc)
                     damage = &window->clipList;
 
                 DamageDamageRegion(&vblank->window->drawable, damage);
+
+                screen_priv->info->after_flip(vblank->crtc, vblank->event_id, ust, vblank->target_msc, vblank->pixmap);
                 return;
             }
 

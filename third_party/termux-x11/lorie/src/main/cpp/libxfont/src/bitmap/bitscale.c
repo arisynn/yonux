@@ -1511,7 +1511,7 @@ BitmapScaleBitmaps(FontPtr pf,          /* scaled font */
 
     bitmapFont->bitmaps = calloc(1, bytestoalloc);
     if (!bitmapFont->bitmaps) {
- fprintf(stderr, "Error: Couldn't allocate bitmaps (%d)\n", bytestoalloc);
+ fprintf(stderr, "Error: Couldn't allocate bitmaps (%zu)\n", bytestoalloc);
 	goto bail;
     }
 
