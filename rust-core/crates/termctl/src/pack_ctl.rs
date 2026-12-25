@@ -4,7 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const DEFAULT_PACK_BASE_URL: &str = "https://github.com/arisynn/yonux/releases/download/v0.1.0";
+const DEFAULT_PACK_BASE_URL: &str =
+    "https://github.com/arisynn/yonux-packages/releases/download/repo-aarch64";
 
 #[derive(Debug, Clone, Deserialize)]
 struct PackIndex {

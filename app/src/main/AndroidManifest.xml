@@ -86,6 +86,10 @@
             android:name="com.termux.x11.LorieApp$Receiver"
             android:process=":x11"
             tools:replace="android:process" />
+        <!-- Remove optional Termux:X11 AccessibilityService so sideloading is not hard-blocked by Play Protect Enhanced Fraud Protection -->
+        <service
+            android:name="com.termux.x11.utils.KeyInterceptor"
+            tools:node="remove" />
 
         <!-- SAF DocumentsProvider exposing $HOME and $PREFIX in Android Files app -->
         <provider

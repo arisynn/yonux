@@ -129,6 +129,63 @@ EOF
 cat > "${BOOT_STAGE}/etc/pacman.d/mirrorlist-glibc" <<'EOF'
 Server = https://sync.termux-pacman.dev/gpkg/$arch
 EOF
+cat > "${BOOT_STAGE}/etc/pacman.d/mirrorlist-yonux" <<'EOF'
+Server = https://github.com/arisynn/yonux-packages/releases/download/repo-$arch
+EOF
+
+cat > "${BOOT_STAGE}/bin/pkg" <<'EOF'
+#!/data/data/io.yonuxos/files/usr/bin/bash
+set -euo pipefail
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+  update|up|sync)
+    yonux-pkg update
+    if command -v pacman >/dev/null 2>&1; then
+      pacman -Sy || true
+    fi
+    ;;
+  search|s)
+    [[ $# -ge 1 ]] || { echo "Usage: pkg search <query>" >&2; exit 2; }
+    if command -v pacman >/dev/null 2>&1; then
+      pacman -Ss "$*" 2>/dev/null || true
+    fi
+    yonux-pkg search "$*"
+    ;;
+  info|show)
+    [[ $# -ge 1 ]] || { echo "Usage: pkg info <package>" >&2; exit 2; }
+    yonux-pkg info "$1"
+    ;;
+  install|in|i)
+    [[ $# -ge 1 ]] || { echo "Usage: pkg install <pkg...>" >&2; exit 2; }
+    yonux_pkgs=()
+    upstream_pkgs=()
+    for p in "$@"; do
+      if [[ "${p}" == yonux-* ]]; then
+        yonux_pkgs+=("${p}")
+      else
+        upstream_pkgs+=("${p}")
+      fi
+    done
+    if (( ${#yonux_pkgs[@]} > 0 )); then
+      pacman -S --noconfirm "${yonux_pkgs[@]}"
+    fi
+    if (( ${#upstream_pkgs[@]} > 0 )); then
+      yonux-pkg install "${upstream_pkgs[@]}"
+    fi
+    ;;
+  *)
+    echo "Yonux Hybrid Package Manager (pkg)"
+    echo "  pkg update               Sync upstream (main/x11/gpkg) + [yonux] GitHub Releases repo"
+    echo "  pkg search <query>       Search packages across [yonux] and termux-pacman"
+    echo "  pkg info <name>          Show package metadata"
+    echo "  pkg install <pkg...>     Install yonux-* via pacman [yonux], others via relocating yonux-pkg"
+    ;;
+esac
+EOF
+chmod 0755 "${BOOT_STAGE}/bin/pkg"
 
 cat > "${BOOT_STAGE}/etc/resolv.conf" <<'EOF'
 nameserver 1.1.1.1
@@ -156,7 +213,7 @@ if [ -t 1 ] && [ "${YONUX_FAILSAFE:-0}" != "1" ]; then
   printf '   |_|\\___/|_| |_|\\__,_/_/\\_\\ \n'
   printf '\033[0m'
   printf ' Yonux — Native TUI-First Linux + X11 On-Demand (No PRoot / No Root)\n'
-  printf ' Packages: pacman | yonux-pkg   Control: yonuxctl | x11-start | x11-stop\n\n'
+  printf ' Packages: pkg install | pacman | yonux-pkg   Control: yonuxctl | x11-start | x11-stop\n\n'
 fi
 EOF
 
