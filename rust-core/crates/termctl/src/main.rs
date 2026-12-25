@@ -98,7 +98,7 @@ fn run_extract_pkg(args: &[String]) -> i32 {
 
 fn print_help() {
     println!(
-        "Yonux Control CLI (yonuxctl / termctl v0.2.1)\n\
+        "Yonux Control CLI (yonuxctl / termctl v0.2.2)\n\
          Subcommands / symlinks:\n\
          \x20 yonux-pkg <update|search|info|install> [pkg...]\n\
          \x20 yonuxos [--root] [-c <cmd>]\n\

@@ -185,18 +185,38 @@ int main(int argc, char **argv) {
 }
 EOF
 gcc -O2 -o "${TEST_DIR}/test_fakeroot" "${TEST_DIR}/test_fakeroot.c"
-FAKEROOT_STATE_FILE="${TEST_DIR}/fakeroot.state" \
+# Conditional pass-through check: when YONUX_FAKE_ROOT is unset, real UID must pass through unchanged
+REAL_UID=$(id -u)
+cat > "${TEST_DIR}/test_fr_off.c" <<'EOF'
+#include <stdio.h>
+#include <unistd.h>
+int main(void) { printf("%u\n", getuid()); return 0; }
+EOF
+gcc -O2 -o "${TEST_DIR}/test_fr_off" "${TEST_DIR}/test_fr_off.c"
+OFF_UID=$(LD_PRELOAD="${TEST_DIR}/libfakeroot_state.so" "${TEST_DIR}/test_fr_off")
+[[ "${OFF_UID}" == "${REAL_UID}" ]]
+echo "PASS: libfakeroot_state.so pass-through returns real uid=${OFF_UID} when YONUX_FAKE_ROOT is unset"
+
+YONUX_FAKE_ROOT=1 FAKEROOT_STATE_FILE="${TEST_DIR}/fakeroot.state" \
   LD_PRELOAD="${TEST_DIR}/libfakeroot_state.so" \
   "${TEST_DIR}/test_fakeroot" "${TEST_DIR}/fakefile.txt"
 
-echo "=== Test 5: YONUXOS_MODE=1 (/etc/os-release remap, /proc/self/attr/current ENOENT, uname scrub) ==="
-mkdir -p "${TEST_DIR}/prefix/glibc/etc"
+echo "=== Test 5: Level-1 YONUXOS_MODE=1 (/etc/*, /tmp/*, /bin/sh, /usr/bin/env, /proc/self/status, attr/current, uname) ==="
+mkdir -p "${TEST_DIR}/prefix/glibc/etc" "${TEST_DIR}/prefix/glibc/bin" "${TEST_DIR}/prefix/tmp"
 cat > "${TEST_DIR}/prefix/glibc/etc/os-release" <<'EOF'
 NAME="YonuxOS"
 ID=yonuxos
 PRETTY_NAME="YonuxOS GNU/Linux (aarch64)"
-VERSION_ID="0.2.1"
+VERSION_ID="0.2.2"
 EOF
+cat > "${TEST_DIR}/prefix/glibc/etc/hosts" <<'EOF'
+127.0.0.1 localhost yonuxos
+EOF
+ln -sf bash "${TEST_DIR}/prefix/glibc/bin/sh"
+cp /bin/sh "${TEST_DIR}/prefix/glibc/bin/bash"
+cp /usr/bin/env "${TEST_DIR}/prefix/glibc/bin/env"
+echo "YONUX_TMP_PROBE" > "${TEST_DIR}/prefix/tmp/yonux_probe.txt"
+
 cat > "${TEST_DIR}/test_yonuxos.c" <<'EOF'
 #include <errno.h>
 #include <fcntl.h>
@@ -206,20 +226,49 @@ cat > "${TEST_DIR}/test_yonuxos.c" <<'EOF'
 #include <sys/utsname.h>
 #include <unistd.h>
 int main(void) {
+    char buf[4096] = {0};
     int fd = open("/etc/os-release", O_RDONLY);
     if (fd < 0) { perror("open /etc/os-release"); return 1; }
-    char buf[512] = {0};
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
-    if (n <= 0 || strstr(buf, "NAME=\"YonuxOS\"") == NULL) {
+    if (n <= 0 || strstr(buf, "NAME=\"YonuxOS\"") == NULL || strstr(buf, "0.2.2") == NULL) {
         fprintf(stderr, "FAIL os-release: %s\n", buf);
         return 1;
     }
-    struct stat st;
-    if (stat("/etc/os-release", &st) != 0 || st.st_size <= 0) {
-        fprintf(stderr, "FAIL stat /etc/os-release\n");
+
+    memset(buf, 0, sizeof(buf));
+    fd = open("/etc/hosts", O_RDONLY);
+    if (fd < 0) { perror("open /etc/hosts"); return 1; }
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0 || strstr(buf, "yonuxos") == NULL) {
+        fprintf(stderr, "FAIL /etc/hosts: %s\n", buf);
         return 1;
     }
+
+    memset(buf, 0, sizeof(buf));
+    fd = open("/tmp/yonux_probe.txt", O_RDONLY);
+    if (fd < 0) { perror("open /tmp/yonux_probe.txt"); return 1; }
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0 || strstr(buf, "YONUX_TMP_PROBE") == NULL) {
+        fprintf(stderr, "FAIL /tmp remap: %s\n", buf);
+        return 1;
+    }
+
+    char rl[256] = {0};
+    ssize_t rn = readlink("/bin/sh", rl, sizeof(rl) - 1);
+    if (rn <= 0 || strcmp(rl, "bash") != 0) {
+        fprintf(stderr, "FAIL readlink /bin/sh: rn=%zd rl=%s\n", rn, rl);
+        return 1;
+    }
+
+    struct stat st;
+    if (stat("/usr/bin/env", &st) != 0 || st.st_size <= 0) {
+        fprintf(stderr, "FAIL stat /usr/bin/env\n");
+        return 1;
+    }
+
     errno = 0;
     int afd = open("/proc/self/attr/current", O_RDONLY);
     if (afd >= 0 || errno != ENOENT) {
@@ -227,32 +276,43 @@ int main(void) {
         if (afd >= 0) close(afd);
         return 1;
     }
+
+    memset(buf, 0, sizeof(buf));
+    int sfd = open("/proc/self/status", O_RDONLY);
+    if (sfd < 0) { perror("open /proc/self/status"); return 1; }
+    n = read(sfd, buf, sizeof(buf) - 1);
+    close(sfd);
+    if (n <= 0 || strstr(buf, "Uid:\t0\t0\t0\t0\n") == NULL || strstr(buf, "Gid:\t0\t0\t0\t0\n") == NULL) {
+        fprintf(stderr, "FAIL /proc/self/status virtual root: %.200s\n", buf);
+        return 1;
+    }
+
     struct utsname u;
     if (uname(&u) != 0 || strstr(u.release, "-yonuxos") == NULL || strcasestr(u.release, "android") != NULL) {
         fprintf(stderr, "FAIL uname release: %s\n", u.release);
         return 1;
     }
-    printf("PASS: YONUXOS_MODE os-release=YonuxOS, attr/current=ENOENT, uname=%s\n", u.release);
+    printf("PASS: Level-1 YONUXOS_MODE (/etc/*, /tmp/*, /bin/sh->bash, /proc/self/status Uid:0, attr=ENOENT, uname=%s)\n", u.release);
     return 0;
 }
 EOF
 gcc -D_GNU_SOURCE -O2 -o "${TEST_DIR}/test_yonuxos" "${TEST_DIR}/test_yonuxos.c"
-YONUXOS_MODE=1 PREFIX="${TEST_DIR}/prefix" GLIBC_PREFIX="${TEST_DIR}/prefix/glibc" \
+YONUXOS_MODE=1 YONUX_FAKE_ROOT=1 PREFIX="${TEST_DIR}/prefix" GLIBC_PREFIX="${TEST_DIR}/prefix/glibc" \
   LD_PRELOAD="${TEST_DIR}/libglibc_compat.so" \
   "${TEST_DIR}/test_yonuxos"
 
-echo "=== Test 6: fake-root LD_PRELOAD preserved across execve in libglibc_compat.so & libtermux_exec.so ==="
-mkdir -p "${TEST_DIR}/prefix/glibc/lib"
-cp "${TEST_DIR}/libfakeroot_state.so" "${TEST_DIR}/prefix/glibc/lib/libfakeroot_state.so"
-cat > "${TEST_DIR}/test_child_id.c" <<'EOF'
+echo "=== Test 6: Zero global LD_PRELOAD leak on child execve while preserving YONUX_FAKE_ROOT=1 ==="
+cat > "${TEST_DIR}/test_child_env.c" <<'EOF'
 #include <stdio.h>
-#include <unistd.h>
+#include <stdlib.h>
 int main(void) {
-    printf("CHILD_UID=%u GID=%u\n", getuid(), getgid());
-    return (getuid() == 0 && getgid() == 0) ? 0 : 1;
+    const char *lp = getenv("LD_PRELOAD");
+    const char *fr = getenv("YONUX_FAKE_ROOT");
+    printf("LD_PRELOAD=[%s] YONUX_FAKE_ROOT=[%s]\n", lp ? lp : "EMPTY", fr ? fr : "UNSET");
+    return (lp == NULL && fr && fr[0] == '1') ? 0 : 1;
 }
 EOF
-gcc -O2 -o "${TEST_DIR}/prefix/glibc/bin/child_id" "${TEST_DIR}/test_child_id.c"
+gcc -O2 -o "${TEST_DIR}/prefix/glibc/bin/child_env" "${TEST_DIR}/test_child_env.c"
 cat > "${TEST_DIR}/test_parent_exec.c" <<'EOF'
 #include <unistd.h>
 extern char **environ;
@@ -265,18 +325,18 @@ int main(int argc, char **argv) {
 EOF
 gcc -O2 -o "${TEST_DIR}/test_parent_exec" "${TEST_DIR}/test_parent_exec.c"
 OUT_GLIBC=$(PREFIX="${TEST_DIR}/prefix" GLIBC_PREFIX="${TEST_DIR}/prefix/glibc" \
-  YONUX_FAKE_ROOT=1 FAKEROOT_STATE_FILE="${TEST_DIR}/fr2.state" \
-  LD_PRELOAD="${TEST_DIR}/libglibc_compat.so:${TEST_DIR}/prefix/glibc/lib/libfakeroot_state.so" \
-  "${TEST_DIR}/test_parent_exec" "${TEST_DIR}/prefix/glibc/bin/child_id")
+  YONUX_FAKE_ROOT=1 \
+  LD_PRELOAD="${TEST_DIR}/libglibc_compat.so" \
+  "${TEST_DIR}/test_parent_exec" "${TEST_DIR}/prefix/glibc/bin/child_env")
 echo "  glibc_compat -> ${OUT_GLIBC}"
-[[ "${OUT_GLIBC}" == *"CHILD_UID=0 GID=0"* ]]
+[[ "${OUT_GLIBC}" == *"LD_PRELOAD=[EMPTY] YONUX_FAKE_ROOT=[1]"* ]]
 OUT_BIONIC=$(PREFIX="${TEST_DIR}/prefix" GLIBC_PREFIX="${TEST_DIR}/prefix/glibc" \
-  YONUX_FAKE_ROOT=1 FAKEROOT_STATE_FILE="${TEST_DIR}/fr2.state" \
-  LD_PRELOAD="${TEST_DIR}/libtermux_exec.so:${TEST_DIR}/prefix/glibc/lib/libfakeroot_state.so" \
-  "${TEST_DIR}/test_parent_exec" "${TEST_DIR}/prefix/glibc/bin/child_id")
+  YONUX_FAKE_ROOT=1 \
+  LD_PRELOAD="${TEST_DIR}/libtermux_exec.so" \
+  "${TEST_DIR}/test_parent_exec" "${TEST_DIR}/prefix/glibc/bin/child_env")
 echo "  termux_exec  -> ${OUT_BIONIC}"
-[[ "${OUT_BIONIC}" == *"CHILD_UID=0 GID=0"* ]]
-echo "PASS: libfakeroot_state.so preserved across both Bionic->Glibc and Glibc->Glibc execve"
+[[ "${OUT_BIONIC}" == *"LD_PRELOAD=[EMPTY] YONUX_FAKE_ROOT=[1]"* ]]
+echo "PASS: LD_PRELOAD cleanly stripped (no libc.so.6 collision) while YONUX_FAKE_ROOT=1 preserved"
 
 echo "=== Cross-compiling Bionic ARM64 shims (NDK r28, 16KB aligned) ==="
 ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"

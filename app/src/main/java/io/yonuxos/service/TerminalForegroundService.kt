@@ -22,6 +22,7 @@ import io.yonuxos.runtime.DnsResolvSync
 import io.yonuxos.runtime.PackManagerBridge
 import io.yonuxos.runtime.ThermalGovernor
 import io.yonuxos.shell2000.Shell2000BinderProvider
+import io.yonuxos.shell2000.ShizukuBridge
 import io.yonuxos.ui.tui.MainActivity
 import io.yonuxos.x11.ClipboardSync
 import io.yonuxos.x11.X11EngineService
@@ -117,7 +118,12 @@ class TerminalForegroundService : Service() {
 
         override fun onPasteTextFromClipboard(session: TerminalSession?) {
             val text = clipboardSync?.readText() ?: return
-            session?.write(text)
+            val emulator = session?.emulator
+            if (emulator != null) {
+                emulator.paste(text)
+            } else {
+                session?.write(text)
+            }
         }
 
         override fun onBell(session: TerminalSession) {}
@@ -148,6 +154,7 @@ class TerminalForegroundService : Service() {
         clipboardSync = ClipboardSync(this)
         dnsSync = DnsResolvSync(this).also { it.start() }
         thermalGovernor = ThermalGovernor(this).also { it.start() }
+        ShizukuBridge.initAutoBind(this)
 
         val sockFile = File(PackManagerBridge.prefixDir(this), "tmp/control.sock")
         controlServer = ControlSocketServer(sockFile, ::handleControlCommand).also { it.start() }
@@ -180,18 +187,25 @@ class TerminalForegroundService : Service() {
         val home = PackManagerBridge.homeDir(this)
         val libExec = File(prefix, "lib/libtermux_exec.so")
         val bashBin = File(prefix, "bin/bash")
+        val caBundle = "${prefix.absolutePath}/etc/tls/cert.pem"
 
         val env = mutableListOf(
             "PREFIX=${prefix.absolutePath}",
             "GLIBC_PREFIX=${prefix.absolutePath}/glibc",
             "HOME=${home.absolutePath}",
+            "PWD=${home.absolutePath}",
             "TMPDIR=${prefix.absolutePath}/tmp",
             "XDG_RUNTIME_DIR=${prefix.absolutePath}/tmp/runtime",
+            "SSL_CERT_FILE=$caBundle",
+            "CURL_CA_BUNDLE=$caBundle",
+            "REQUESTS_CA_BUNDLE=$caBundle",
+            "GIT_SSL_CAINFO=$caBundle",
             "PATH=${prefix.absolutePath}/bin:${prefix.absolutePath}/glibc/bin:/system/bin",
             "TERM=xterm-256color",
             "COLORTERM=truecolor",
             "LANG=en_US.UTF-8",
-            "TERMINFO=${prefix.absolutePath}/share/terminfo"
+            "TERMINFO=${prefix.absolutePath}/share/terminfo",
+            "PS1=\\[\\033[38;2;0;229;163m\\]yonux\\[\\033[0m\\] \\[\\033[38;2;139;148;158m\\]\\W\\[\\033[0m\\] \\[\\033[38;2;0;229;163m\\]\$\\[\\033[0m\\] "
         )
         if (failsafe) {
             env.add("YONUX_FAILSAFE=1")
@@ -204,10 +218,12 @@ class TerminalForegroundService : Service() {
         } else {
             "/system/bin/sh"
         }
+        // JNI.createSubprocess passes `args` directly as `argv[]`, so `args[0]` MUST be argv[0].
+        // Using `-bash` starts a real POSIX login shell without corrupting `\s` to `--login`.
         val args = if (!failsafe && shellPath.endsWith("/bash")) {
-            arrayOf("--login")
+            arrayOf("-bash")
         } else {
-            arrayOf("-i")
+            arrayOf("sh", "-i")
         }
 
         val session = TerminalSession(
@@ -218,7 +234,7 @@ class TerminalForegroundService : Service() {
             4000,
             sessionClient
         )
-        sessionTitles[session] = if (failsafe) "Yonux Failsafe" else "Yonux ${sessions.size + 1}"
+        sessionTitles[session] = if (failsafe) "Failsafe" else "Yonux ${sessions.size + 1}"
         sessions.add(session)
         onSessionsChanged?.invoke()
         updateNotification()
@@ -448,11 +464,12 @@ class TerminalForegroundService : Service() {
                 }
             }
             "EXEC_SHELL2000" -> {
-                val daemon = Shell2000BinderProvider.currentService
+                val daemon = ShizukuBridge.activeService()
+                    ?: ShizukuBridge.ensureBoundBlocking(this, 3000L)
                 if (daemon == null) {
                     JSONObject().apply {
                         put("ok", false)
-                        put("message", "UID 2000 daemon not active (run: as-shell --pair <host:port> <code> && as-shell --bootstrap <host:port>)")
+                        put("message", "UID 2000 daemon not active (grant Shizuku in Control Center or run: as-shell --pair <host:port> <code> && as-shell --bootstrap <host:port>)")
                         put("exit_code", 1)
                     }
                 } else {
@@ -465,11 +482,12 @@ class TerminalForegroundService : Service() {
                 }
             }
             "FIX_PHANTOM_KILLER" -> {
-                val daemon = Shell2000BinderProvider.currentService
+                val daemon = ShizukuBridge.activeService()
+                    ?: ShizukuBridge.ensureBoundBlocking(this, 3000L)
                 if (daemon == null) {
                     JSONObject().apply {
                         put("ok", false)
-                        put("message", "UID 2000 daemon required to apply device_config phantom process fix")
+                        put("message", "UID 2000 daemon required (grant Shizuku in Control Center or pair Wireless ADB)")
                         put("exit_code", 1)
                     }
                 } else {
@@ -487,6 +505,34 @@ class TerminalForegroundService : Service() {
                 put("exit_code", 2)
             }
         }
+    }
+
+    fun isWakeLockHeld(): Boolean = wakeLock?.isHeld == true
+
+    fun setWakeLockEnabled(enabled: Boolean) {
+        if (enabled && !isWakeLockHeld()) {
+            toggleWakeLock()
+            updateNotification()
+        } else if (!enabled && isWakeLockHeld()) {
+            toggleWakeLock()
+            updateNotification()
+        }
+    }
+
+    fun renameSession(session: TerminalSession, title: String) {
+        val clean = title.trim()
+        if (clean.isNotEmpty()) {
+            sessionTitles[session] = clean
+            onSessionsChanged?.invoke()
+        }
+    }
+
+    fun closeSession(session: TerminalSession) {
+        runCatching { session.finishIfRunning() }
+        sessions.remove(session)
+        sessionTitles.remove(session)
+        onSessionsChanged?.invoke()
+        updateNotification()
     }
 
     private fun toggleWakeLock() {

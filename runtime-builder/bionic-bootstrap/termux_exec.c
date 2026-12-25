@@ -84,12 +84,11 @@ static int is_glibc_preload_token(const char *tok, const char *glibc_prefix) {
 }
 
 /*
- * Filters LD_PRELOAD ABI-safely:
- * - for_glibc == 1: keep ONLY Glibc preload entries (e.g. libfakeroot_state.so),
- *   strip Bionic entries (libtermux_exec.so) and Bionic LD_LIBRARY_PATH, and ensure
- *   libfakeroot_state.so is present whenever YONUX_FAKE_ROOT=1.
- * - for_glibc == 0: keep ONLY Bionic preload entries, strip Glibc preload entries
- *   so Bionic binaries never crash with `library "libc.so.6" not found`.
+ * ABI-safe LD_PRELOAD isolation (v0.2.2):
+ * - Glibc shims (`libglibc_compat.so`, `libandroid-shmem.so`, `libfakeroot_state.so`) live
+ *   exclusively in `$GLIBC_PREFIX/etc/ld.so.preload` and are NEVER injected into global LD_PRELOAD.
+ * - for_glibc == 1: strip LD_PRELOAD and LD_LIBRARY_PATH completely so Android/Bionic libs never leak into Glibc.
+ * - for_glibc == 0: strip any Glibc preload token defensively so Bionic binaries never hit `libc.so.6 not found`.
  */
 static void filter_env_for_abi(
     char *const envp[],
@@ -101,8 +100,6 @@ static void filter_env_for_abi(
 ) {
     int idx = 0;
     const char *orig_preload = NULL;
-    const char *fake_root_env = get_env_val(envp, "YONUX_FAKE_ROOT");
-    int want_fake_root = (for_glibc && fake_root_env && strcmp(fake_root_env, "1") == 0);
 
     if (envp) {
         for (int i = 0; envp[i] != NULL && idx < MAX_ENVS - 2; ++i) {
@@ -117,48 +114,30 @@ static void filter_env_for_abi(
         }
     }
 
-    char filtered[1024];
-    filtered[0] = '\0';
-    size_t flen = 0;
-    int has_fakeroot = 0;
-
-    if (orig_preload && orig_preload[0] != '\0') {
+    if (!for_glibc && orig_preload && orig_preload[0] != '\0') {
+        char filtered[1024];
+        filtered[0] = '\0';
+        size_t flen = 0;
         char copy[1024];
         snprintf(copy, sizeof(copy), "%s", orig_preload);
         char *saveptr = NULL;
         for (char *tok = strtok_r(copy, ": ", &saveptr); tok != NULL; tok = strtok_r(NULL, ": ", &saveptr)) {
-            int tok_is_glibc = is_glibc_preload_token(tok, glibc_prefix);
-            if ((for_glibc && tok_is_glibc) || (!for_glibc && !tok_is_glibc)) {
+            if (!is_glibc_preload_token(tok, glibc_prefix)) {
                 size_t tlen = strlen(tok);
                 if (flen + tlen + 2 < sizeof(filtered)) {
                     if (flen > 0) filtered[flen++] = ':';
                     memcpy(filtered + flen, tok, tlen);
                     flen += tlen;
                     filtered[flen] = '\0';
-                    if (strstr(tok, "libfakeroot_state.so") != NULL) has_fakeroot = 1;
                 }
             }
         }
-    }
-
-    if (want_fake_root && !has_fakeroot) {
-        char fr_path[512];
-        snprintf(fr_path, sizeof(fr_path), "%s/lib/libfakeroot_state.so", glibc_prefix);
-        if (access(fr_path, R_OK) == 0) {
-            size_t tlen = strlen(fr_path);
-            if (flen + tlen + 2 < sizeof(filtered)) {
-                if (flen > 0) filtered[flen++] = ':';
-                memcpy(filtered + flen, fr_path, tlen);
-                flen += tlen;
-                filtered[flen] = '\0';
-            }
+        if (flen > 0 && idx < MAX_ENVS - 1) {
+            snprintf(preload_buf, preload_buf_sz, "LD_PRELOAD=%s", filtered);
+            out_env[idx++] = preload_buf;
         }
     }
 
-    if (flen > 0 && idx < MAX_ENVS - 1) {
-        snprintf(preload_buf, preload_buf_sz, "LD_PRELOAD=%s", filtered);
-        out_env[idx++] = preload_buf;
-    }
     out_env[idx] = NULL;
 }
 

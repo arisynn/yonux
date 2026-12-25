@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 object PackManagerBridge {
     private const val TAG = "YonuxBootstrap"
+    private const val CANONICAL_FILES_DIR = "/data/data/io.yonuxos/files"
     private val gnupgInitStarted = AtomicBoolean(false)
 
     init {
@@ -28,17 +29,31 @@ object PackManagerBridge {
 
     external fun nativeIsElf16KbAligned(elfPath: String): Boolean
 
-    fun prefixDir(context: Context): File = File(context.filesDir, "usr")
-    fun homeDir(context: Context): File = File(context.filesDir, "home")
+    /**
+     * Normalizes `/data/user/0/io.yonuxos/files` to `/data/data/io.yonuxos/files` on primary
+     * Android user 0 so `HOME`, `PWD`, and `PREFIX` match the relocated 31-byte prefix and bash
+     * always collapses `$HOME` to `~`.
+     */
+    private fun canonicalFilesDir(context: Context): File {
+        val raw = context.filesDir
+        if (raw.absolutePath == "/data/user/0/io.yonuxos/files") {
+            val canonical = File(CANONICAL_FILES_DIR)
+            if (canonical.isDirectory) return canonical
+        }
+        return raw
+    }
+
+    fun prefixDir(context: Context): File = File(canonicalFilesDir(context), "usr")
+    fun homeDir(context: Context): File = File(canonicalFilesDir(context), "home")
     fun glibcDir(context: Context): File = File(prefixDir(context), "glibc")
 
     /**
      * Extracts the bundled Ed25519-signed `bootstrap-tui-bionic.tar.zst` on first launch
      * through the Rust `packmgr` engine (anti-ZipSlip + 16KB ELF check + atomic swap).
      *
-     * On in-place APK upgrades (e.g. `0.2.0` -> `0.2.1`), safely overlays only Yonux core
-     * binaries, shims, mirrorlists, and config files without removing user packages or `$HOME`,
-     * and auto-initializes `$PREFIX/etc/pacman.d/gnupg` once via `pacman-key`.
+     * On in-place APK upgrades (e.g. `0.2.1` -> `0.2.2`), safely overlays only Yonux core
+     * binaries, shims, mirrorlists, MOTD, `bash.bashrc`, and Glibc `/etc` files without
+     * removing user packages or `$HOME`, and auto-initializes `$PREFIX/etc/pacman.d/gnupg`.
      */
     fun ensureBootstrapInstalled(context: Context): Result<Unit> {
         val prefix = prefixDir(context)
@@ -54,7 +69,6 @@ object PackManagerBridge {
                 ensureGnupgInitializedAsync(prefix, home)
                 return Result.success(Unit)
             }
-            // In-place upgrade: verify signed bootstrap into staging and overlay Yonux core files only.
             val upgradeRes = upgradeBootstrapOverlay(context, prefix, home, currentVersion)
             ensureGnupgInitializedAsync(prefix, home)
             return upgradeRes
@@ -82,7 +96,7 @@ object PackManagerBridge {
                 File(prefix, "tmp/.X11-unix").mkdirs()
                 File(prefix, "tmp/runtime").mkdirs()
                 File(prefix, "etc/pacman.d/gnupg").mkdirs()
-                runCatching { Os.chmod(File(prefix, "etc/pacman.d/gnupg").absolutePath, 0x1c0) } // 0700
+                runCatching { Os.chmod(File(prefix, "etc/pacman.d/gnupg").absolutePath, 0x1c0) }
                 runCatching {
                     versionStamp.parentFile?.mkdirs()
                     versionStamp.writeText("$currentVersion\n")
@@ -136,12 +150,19 @@ object PackManagerBridge {
                 "etc/pacman.d/mirrorlist-yonux",
                 "etc/pack_pubkey.hex",
                 "etc/profile",
+                "etc/bash.bashrc",
+                "etc/motd",
+                "etc/motd-playstore",
+                "etc/motd.sh",
                 "glibc/etc/os-release",
                 "glibc/etc/ld.so.preload",
                 "glibc/etc/passwd",
                 "glibc/etc/group",
+                "glibc/etc/hosts",
                 "glibc/etc/profile",
+                "glibc/etc/bash.bashrc",
                 "glibc/lib/libglibc_compat.so",
+                "glibc/lib/libandroid-shmem.so",
                 "glibc/lib/libfakeroot_state.so"
             )
             for (rel in coreFiles) {
@@ -153,7 +174,7 @@ object PackManagerBridge {
                 src.inputStream().use { input ->
                     tmpDst.outputStream().use { output -> input.copyTo(output) }
                 }
-                if (rel.startsWith("bin/") || rel.endsWith(".so")) {
+                if (rel.startsWith("bin/") || rel.endsWith(".so") || rel.endsWith(".sh")) {
                     tmpDst.setExecutable(true, false)
                 }
                 if (!tmpDst.renameTo(dst)) {
@@ -161,6 +182,29 @@ object PackManagerBridge {
                     tmpDst.renameTo(dst)
                 }
             }
+
+            // Ensure Glibc resolv.conf & CA bundle symlinks exist for TLS/DNS (handle dangling symlinks)
+            val glibcResolv = File(prefix, "glibc/etc/resolv.conf")
+            if (!glibcResolv.isFile) {
+                val srcResolv = File(prefix, "etc/resolv.conf").takeIf { it.isFile }
+                    ?: File(staging, "glibc/etc/resolv.conf")
+                if (srcResolv.isFile) {
+                    glibcResolv.parentFile?.mkdirs()
+                    runCatching { Os.remove(glibcResolv.absolutePath) }
+                    val tmpResolv = File(glibcResolv.parentFile, ".resolv.conf.new")
+                    srcResolv.inputStream().use { input ->
+                        tmpResolv.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    tmpResolv.renameTo(glibcResolv)
+                }
+            }
+            File(prefix, "glibc/etc/ssl/certs").mkdirs()
+            replaceSymlink(File(prefix, "glibc/etc/ssl/certs/ca-certificates.crt"), "../../../../etc/tls/cert.pem")
+            replaceSymlink(File(prefix, "glibc/etc/ssl/cert.pem"), "../../../etc/tls/cert.pem")
+
+            // Remove stale Termux-branded profile.d scripts if present from earlier installs
+            File(prefix, "etc/profile.d/01-termux-bootstrap-second-stage-fallback.sh").delete()
+            File(prefix, "etc/profile.d/init-termux-properties.sh").delete()
 
             val binAliases = listOf(
                 "yonuxctl", "yonux-pkg", "x11-start", "x11-stop", "pack-ctl", "gpu-driver",

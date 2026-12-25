@@ -161,25 +161,30 @@ fn resolve_glibc_script_exec(
 fn configure_glibc_env(cmd: &mut Command, prefix: &Path, enable_fake_root: bool) {
     let glibc_prefix = prefix.join("glibc");
     let tmp = prefix.join("tmp");
-    let fake_shim = glibc_prefix.join("lib/libfakeroot_state.so");
     let state_file = tmp.join("fakeroot.state");
+    let ca_bundle = prefix.join("etc/tls/cert.pem");
     let want_fake_root = enable_fake_root
         || std::env::var("YONUX_FAKE_ROOT")
             .map(|v| v == "1")
             .unwrap_or(false);
 
+    // Strictly remove LD_PRELOAD & LD_LIBRARY_PATH: Glibc loads `libglibc_compat.so`,
+    // `libandroid-shmem.so`, and `libfakeroot_state.so` via `$GLIBC_PREFIX/etc/ld.so.preload`,
+    // keeping Bionic child binaries (curl, tar, pacman, yonux-pkg, agy) 100% isolated.
     cmd.env_remove("LD_PRELOAD")
         .env_remove("LD_LIBRARY_PATH")
         .env("PREFIX", prefix)
         .env("GLIBC_PREFIX", &glibc_prefix)
         .env("TMPDIR", &tmp)
         .env("XDG_RUNTIME_DIR", tmp.join("runtime"))
-        .env("SSL_CERT_FILE", prefix.join("etc/tls/cert.pem"));
+        .env("SSL_CERT_FILE", &ca_bundle)
+        .env("CURL_CA_BUNDLE", &ca_bundle)
+        .env("REQUESTS_CA_BUNDLE", &ca_bundle)
+        .env("GIT_SSL_CAINFO", &ca_bundle);
 
-    if want_fake_root && fake_shim.exists() {
+    if want_fake_root {
         cmd.env("YONUX_FAKE_ROOT", "1")
-            .env("FAKEROOT_STATE_FILE", state_file)
-            .env("LD_PRELOAD", &fake_shim);
+            .env("FAKEROOT_STATE_FILE", state_file);
     }
 }
 
@@ -191,8 +196,6 @@ fn build_glibc_elf_command(
 ) -> Command {
     let glibc_prefix = prefix.join("glibc");
     let loader = glibc_prefix.join("lib/ld-linux-aarch64.so.1");
-    let glibc_lib = glibc_prefix.join("lib");
-    let fake_shim = glibc_lib.join("libfakeroot_state.so");
     let want_fake_root = enable_fake_root
         || std::env::var("YONUX_FAKE_ROOT")
             .map(|v| v == "1")
@@ -200,9 +203,6 @@ fn build_glibc_elf_command(
 
     let mut cmd = if loader.exists() {
         let mut c = Command::new(&loader);
-        if want_fake_root && fake_shim.exists() {
-            c.arg("--preload").arg(&fake_shim);
-        }
         c.arg(elf_path).args(elf_args);
         c
     } else {
@@ -648,9 +648,10 @@ pub fn run_yonuxos(args: &[String]) -> i32 {
         return 1;
     }
 
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| prefix.parent().unwrap_or(&prefix).join("home"));
+    let raw_home = std::env::var("HOME")
+        .unwrap_or_else(|_| prefix.parent().unwrap_or(&prefix).join("home").to_string_lossy().into_owned());
+    let home_str = raw_home.replace("/data/user/0/io.yonuxos", "/data/data/io.yonuxos");
+    let home = PathBuf::from(&home_str);
     let local_bin = home.join(".local/bin");
     let clean_path = format!(
         "{}:{}:{}",
@@ -666,6 +667,16 @@ pub fn run_yonuxos(args: &[String]) -> i32 {
     };
 
     let mut cmd = build_glibc_elf_command(&glibc_bash, &bash_args, &prefix, root_mode);
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_str = cwd.to_string_lossy();
+        if cwd_str.starts_with("/data/user/0/io.yonuxos") {
+            let norm_cwd = cwd_str.replacen("/data/user/0/io.yonuxos", "/data/data/io.yonuxos", 1);
+            let norm_path = PathBuf::from(&norm_cwd);
+            if norm_path.is_dir() {
+                cmd.current_dir(&norm_path).env("PWD", &norm_cwd);
+            }
+        }
+    }
     for var in ANDROID_ENV_VARS {
         cmd.env_remove(var);
     }
@@ -680,11 +691,11 @@ pub fn run_yonuxos(args: &[String]) -> i32 {
     if root_mode {
         cmd.env("USER", "root")
             .env("LOGNAME", "root")
-            .env("PS1", "\\[\\033[1;32m\\]root@yonuxos\\[\\033[0m\\]:\\[\\033[1;34m\\]\\w\\[\\033[0m\\]# ");
+            .env("PS1", "\\[\\033[1;32m\\]root@yonuxos\\[\\033[0m\\] \\[\\033[1;34m\\]\\W\\[\\033[0m\\] \\[\\033[1;32m\\]#\\[\\033[0m\\] ");
     } else {
         cmd.env("USER", "yonux")
             .env("LOGNAME", "yonux")
-            .env("PS1", "\\[\\033[1;36m\\]yonux@yonuxos\\[\\033[0m\\]:\\[\\033[1;34m\\]\\w\\[\\033[0m\\]$ ");
+            .env("PS1", "\\[\\033[1;36m\\]yonuxos\\[\\033[0m\\] \\[\\033[1;34m\\]\\W\\[\\033[0m\\] \\[\\033[1;36m\\]$\\[\\033[0m\\] ");
     }
 
     let err = cmd.exec();

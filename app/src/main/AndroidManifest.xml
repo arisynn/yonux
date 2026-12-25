@@ -109,6 +109,15 @@
             android:authorities="io.yonuxos.shell2000.binder"
             android:exported="true" />
 
+        <!-- Shizuku Binder provider for direct UID 2000 permission & UserService integration -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
         <!-- Opt-in post-reboot auto-rebootstrap receiver guarded by 15s adb_wifi_enabled watchdog -->
         <receiver
             android:name="io.yonuxos.shell2000.Shell2000BootReceiver"

@@ -18,6 +18,18 @@
 #define SYS_SECCOMP 1
 #endif
 
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+
+#ifndef __NR_memfd_create
+#if defined(__aarch64__)
+#define __NR_memfd_create 279
+#elif defined(__x86_64__)
+#define __NR_memfd_create 319
+#endif
+#endif
+
 #define DEFAULT_PREFIX "/data/data/io.yonuxos/files/usr"
 #define MAX_ARGS 512
 #define MAX_ENVS 512
@@ -32,6 +44,8 @@ typedef int (*xstat_fn_t)(int ver, const char *pathname, struct stat *buf);
 typedef int (*fxstatat_fn_t)(int ver, int dirfd, const char *pathname, struct stat *buf, int flags);
 typedef int (*access_fn_t)(const char *pathname, int mode);
 typedef int (*faccessat_fn_t)(int dirfd, const char *pathname, int mode, int flags);
+typedef ssize_t (*readlink_fn_t)(const char *pathname, char *buf, size_t bufsiz);
+typedef ssize_t (*readlinkat_fn_t)(int dirfd, const char *pathname, char *buf, size_t bufsiz);
 typedef int (*uname_fn_t)(struct utsname *buf);
 
 static execve_fn_t real_execve = NULL;
@@ -49,6 +63,8 @@ static xstat_fn_t real_lxstat = NULL;
 static fxstatat_fn_t real_fxstatat = NULL;
 static access_fn_t real_access = NULL;
 static faccessat_fn_t real_faccessat = NULL;
+static readlink_fn_t real_readlink = NULL;
+static readlinkat_fn_t real_readlinkat = NULL;
 static uname_fn_t real_uname = NULL;
 
 static void ensure_syms(void) {
@@ -67,11 +83,21 @@ static void ensure_syms(void) {
     if (!real_fxstatat) real_fxstatat = (fxstatat_fn_t)dlsym(RTLD_NEXT, "__fxstatat");
     if (!real_access) real_access = (access_fn_t)dlsym(RTLD_NEXT, "access");
     if (!real_faccessat) real_faccessat = (faccessat_fn_t)dlsym(RTLD_NEXT, "faccessat");
+    if (!real_readlink) real_readlink = (readlink_fn_t)dlsym(RTLD_NEXT, "readlink");
+    if (!real_readlinkat) real_readlinkat = (readlinkat_fn_t)dlsym(RTLD_NEXT, "readlinkat");
     if (!real_uname) real_uname = (uname_fn_t)dlsym(RTLD_NEXT, "uname");
 }
 
 static int raw_open_ro(const char *path) {
     return (int)syscall(__NR_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+}
+
+static int raw_path_exists(const char *path) {
+    return (int)syscall(__NR_faccessat, AT_FDCWD, path, F_OK, 0) == 0;
+}
+
+static int raw_path_executable(const char *path) {
+    return (int)syscall(__NR_faccessat, AT_FDCWD, path, X_OK, 0) == 0;
 }
 
 static void sigsys_handler(int sig, siginfo_t *info, void *ucontext) {
@@ -100,9 +126,19 @@ static void yonux_glibc_compat_init(void) {
     sigaction(SIGSYS, &sa, NULL);
 }
 
-static int is_yonuxos_mode(void) {
+static inline int is_yonuxos_mode(void) {
     const char *v = getenv("YONUXOS_MODE");
-    return (v && strcmp(v, "1") == 0);
+    return (v && v[0] == '1' && v[1] == '\0');
+}
+
+static inline int is_fake_root_mode(void) {
+    const char *v = getenv("YONUX_FAKE_ROOT");
+    return (v && v[0] == '1' && v[1] == '\0');
+}
+
+static const char *get_prefix_env(void) {
+    const char *prefix = getenv("PREFIX");
+    return (prefix && prefix[0] != '\0') ? prefix : DEFAULT_PREFIX;
 }
 
 static void get_glibc_prefix_buf(char *out, size_t out_sz) {
@@ -111,9 +147,7 @@ static void get_glibc_prefix_buf(char *out, size_t out_sz) {
         snprintf(out, out_sz, "%s", gp);
         return;
     }
-    const char *prefix = getenv("PREFIX");
-    if (!prefix || prefix[0] == '\0') prefix = DEFAULT_PREFIX;
-    snprintf(out, out_sz, "%s/glibc", prefix);
+    snprintf(out, out_sz, "%s/glibc", get_prefix_env());
 }
 
 static int is_selinux_attr_path(const char *path) {
@@ -129,23 +163,174 @@ static int is_selinux_attr_path(const char *path) {
     return 0;
 }
 
+static int is_proc_self_status_path(const char *path) {
+    if (!path) return 0;
+    return (strcmp(path, "/proc/self/status") == 0 ||
+            strcmp(path, "/proc/thread-self/status") == 0);
+}
+
 /*
+ * Synthesizes `/proc/self/status` with `Uid:\t0\t0\t0\t0` and `Gid:\t0\t0\t0\t0`
+ * backed by an anonymous `memfd_create` fd (or unlinked temp file in `$TMPDIR`).
+ */
+static int open_virtual_proc_status(int flags) {
+    int src_fd = raw_open_ro("/proc/self/status");
+    if (src_fd < 0) return -1;
+
+    char raw_buf[8192];
+    ssize_t total = 0;
+    while (total < (ssize_t)sizeof(raw_buf) - 1) {
+        ssize_t n = read(src_fd, raw_buf + total, sizeof(raw_buf) - 1 - (size_t)total);
+        if (n <= 0) break;
+        total += n;
+    }
+    close(src_fd);
+    raw_buf[total] = '\0';
+
+    char out_buf[8192];
+    size_t out_len = 0;
+    char *line = raw_buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        size_t line_len = nl ? (size_t)(nl - line + 1) : strlen(line);
+        const char *write_ptr = line;
+        size_t write_len = line_len;
+
+        if (strncmp(line, "Uid:\t", 5) == 0 || strncmp(line, "Uid: ", 5) == 0) {
+            write_ptr = "Uid:\t0\t0\t0\t0\n";
+            write_len = strlen(write_ptr);
+        } else if (strncmp(line, "Gid:\t", 5) == 0 || strncmp(line, "Gid: ", 5) == 0) {
+            write_ptr = "Gid:\t0\t0\t0\t0\n";
+            write_len = strlen(write_ptr);
+        }
+
+        if (out_len + write_len < sizeof(out_buf)) {
+            memcpy(out_buf + out_len, write_ptr, write_len);
+            out_len += write_len;
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+
+    int vfd = -1;
+#ifdef __NR_memfd_create
+    unsigned int mfd_flags = (flags & O_CLOEXEC) ? MFD_CLOEXEC : 0;
+    vfd = (int)syscall(__NR_memfd_create, "yonux_proc_status", mfd_flags);
+#endif
+    if (vfd < 0) {
+        const char *tmp = getenv("TMPDIR");
+        char tmp_dir[512];
+        if (!tmp || tmp[0] == '\0') {
+            snprintf(tmp_dir, sizeof(tmp_dir), "%s/tmp", get_prefix_env());
+            tmp = tmp_dir;
+        }
+        char tmpl[640];
+        snprintf(tmpl, sizeof(tmpl), "%s/.yonux_status_%d_XXXXXX", tmp, (int)getpid());
+        vfd = mkstemp(tmpl);
+        if (vfd >= 0) {
+            unlink(tmpl);
+            if (flags & O_CLOEXEC) {
+                fcntl(vfd, F_SETFD, FD_CLOEXEC);
+            }
+        }
+    }
+    if (vfd < 0) return -1;
+
+    size_t written = 0;
+    while (written < out_len) {
+        ssize_t w = write(vfd, out_buf + written, out_len - written);
+        if (w <= 0) break;
+        written += (size_t)w;
+    }
+    lseek(vfd, 0, SEEK_SET);
+    return vfd;
+}
+
+/*
+ * Level-1 `yonuxos` virtual path mapper (active when `YONUXOS_MODE=1`):
  * Returns:
- *   -1 -> block with ENOENT (e.g. /proc/self/attr/current in YONUXOS_MODE=1)
- *    1 -> redirected path written into `buf` (e.g. /etc/os-release -> $GLIBC_PREFIX/etc/os-release)
+ *   -1 -> block with ENOENT (e.g. /proc/self/attr/current)
+ *    1 -> redirected path written into `buf`
  *    0 -> pass through unchanged
  */
 static int maybe_remap_yonuxos_path(const char *pathname, char *buf, size_t buf_sz) {
-    if (!pathname || !is_yonuxos_mode()) return 0;
+    if (!pathname || pathname[0] != '/' || !is_yonuxos_mode()) return 0;
+
     if (is_selinux_attr_path(pathname)) {
         return -1;
     }
-    if (strcmp(pathname, "/etc/os-release") == 0 || strcmp(pathname, "/usr/lib/os-release") == 0) {
-        char gp[512];
-        get_glibc_prefix_buf(gp, sizeof(gp));
-        snprintf(buf, buf_sz, "%s/etc/os-release", gp);
+
+    const char *prefix = get_prefix_env();
+    char gp[512];
+    get_glibc_prefix_buf(gp, sizeof(gp));
+
+    /* 1. /bin/sh, /usr/bin/env, and /bin/* or /usr/bin/* */
+    if (strcmp(pathname, "/bin/sh") == 0) {
+        snprintf(buf, buf_sz, "%s/bin/sh", gp);
+        if (raw_path_exists(buf)) return 1;
+        snprintf(buf, buf_sz, "%s/bin/bash", gp);
+        if (raw_path_exists(buf)) return 1;
+        snprintf(buf, buf_sz, "%s/bin/sh", prefix);
+        if (raw_path_exists(buf)) return 1;
+        return 0;
+    }
+    if (strcmp(pathname, "/usr/bin/env") == 0 || strcmp(pathname, "/bin/env") == 0) {
+        snprintf(buf, buf_sz, "%s/bin/env", gp);
+        if (raw_path_exists(buf)) return 1;
+        snprintf(buf, buf_sz, "%s/bin/env", prefix);
+        if (raw_path_exists(buf)) return 1;
+        return 0;
+    }
+    if (strncmp(pathname, "/bin/", 5) == 0 && pathname[5] != '\0') {
+        snprintf(buf, buf_sz, "%s/bin/%s", gp, pathname + 5);
+        if (raw_path_exists(buf)) return 1;
+        snprintf(buf, buf_sz, "%s/bin/%s", prefix, pathname + 5);
+        if (raw_path_exists(buf)) return 1;
+        return 0;
+    }
+    if (strncmp(pathname, "/usr/bin/", 9) == 0 && pathname[9] != '\0') {
+        snprintf(buf, buf_sz, "%s/bin/%s", gp, pathname + 9);
+        if (raw_path_exists(buf)) return 1;
+        snprintf(buf, buf_sz, "%s/bin/%s", prefix, pathname + 9);
+        if (raw_path_exists(buf)) return 1;
+        return 0;
+    }
+
+    /* 2. /tmp and /tmp/* -> $PREFIX/tmp and $PREFIX/tmp/* */
+    if (strcmp(pathname, "/tmp") == 0) {
+        snprintf(buf, buf_sz, "%s/tmp", prefix);
         return 1;
     }
+    if (strncmp(pathname, "/tmp/", 5) == 0) {
+        snprintf(buf, buf_sz, "%s/tmp/%s", prefix, pathname + 5);
+        return 1;
+    }
+
+    /* 3. /usr/lib/os-release -> $GLIBC_PREFIX/etc/os-release */
+    if (strcmp(pathname, "/usr/lib/os-release") == 0) {
+        snprintf(buf, buf_sz, "%s/etc/os-release", gp);
+        if (raw_path_exists(buf)) return 1;
+        return 0;
+    }
+
+    /* 4. /etc/* -> prefer $GLIBC_PREFIX/etc/* (os-release, resolv.conf, hosts, passwd, group, ssl/certs) */
+    if (strncmp(pathname, "/etc/", 5) == 0 && pathname[5] != '\0') {
+        const char *rest = pathname + 5;
+        snprintf(buf, buf_sz, "%s/etc/%s", gp, rest);
+        if (raw_path_exists(buf)) return 1;
+        /* Fallback for CA bundle paths directly to $PREFIX/etc/tls/cert.pem */
+        if (strcmp(rest, "ssl/certs/ca-certificates.crt") == 0 ||
+            strcmp(rest, "ssl/cert.pem") == 0 ||
+            strcmp(rest, "pki/tls/certs/ca-bundle.crt") == 0) {
+            snprintf(buf, buf_sz, "%s/etc/tls/cert.pem", prefix);
+            if (raw_path_exists(buf)) return 1;
+        }
+        /* Fallback for resolv.conf to $PREFIX/etc/resolv.conf */
+        if (strcmp(rest, "resolv.conf") == 0) {
+            snprintf(buf, buf_sz, "%s/etc/resolv.conf", prefix);
+            if (raw_path_exists(buf)) return 1;
+        }
+    }
+
     return 0;
 }
 
@@ -158,7 +343,11 @@ int open(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    char remap[600];
+    if (is_yonuxos_mode() && is_fake_root_mode() && is_proc_self_status_path(pathname)) {
+        int vfd = open_virtual_proc_status(flags);
+        if (vfd >= 0) return vfd;
+    }
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -175,7 +364,11 @@ int open64(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    char remap[600];
+    if (is_yonuxos_mode() && is_fake_root_mode() && is_proc_self_status_path(pathname)) {
+        int vfd = open_virtual_proc_status(flags);
+        if (vfd >= 0) return vfd;
+    }
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -193,7 +386,11 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    char remap[600];
+    if (is_yonuxos_mode() && is_fake_root_mode() && is_proc_self_status_path(pathname)) {
+        int vfd = open_virtual_proc_status(flags);
+        if (vfd >= 0) return vfd;
+    }
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -210,7 +407,11 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    char remap[600];
+    if (is_yonuxos_mode() && is_fake_root_mode() && is_proc_self_status_path(pathname)) {
+        int vfd = open_virtual_proc_status(flags);
+        if (vfd >= 0) return vfd;
+    }
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -229,7 +430,15 @@ int __openat_2(int dirfd, const char *pathname, int flags) {
 
 FILE *fopen(const char *pathname, const char *mode) {
     ensure_syms();
-    char remap[600];
+    if (is_yonuxos_mode() && is_fake_root_mode() && is_proc_self_status_path(pathname)) {
+        int vfd = open_virtual_proc_status(O_RDONLY | O_CLOEXEC);
+        if (vfd >= 0) {
+            FILE *fp = fdopen(vfd, mode ? mode : "r");
+            if (fp) return fp;
+            close(vfd);
+        }
+    }
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return NULL; }
     const char *p = (act > 0) ? remap : pathname;
@@ -238,7 +447,15 @@ FILE *fopen(const char *pathname, const char *mode) {
 
 FILE *fopen64(const char *pathname, const char *mode) {
     ensure_syms();
-    char remap[600];
+    if (is_yonuxos_mode() && is_fake_root_mode() && is_proc_self_status_path(pathname)) {
+        int vfd = open_virtual_proc_status(O_RDONLY | O_CLOEXEC);
+        if (vfd >= 0) {
+            FILE *fp = fdopen(vfd, mode ? mode : "r");
+            if (fp) return fp;
+            close(vfd);
+        }
+    }
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return NULL; }
     const char *p = (act > 0) ? remap : pathname;
@@ -248,7 +465,7 @@ FILE *fopen64(const char *pathname, const char *mode) {
 
 int stat(const char *pathname, struct stat *buf) {
     ensure_syms();
-    char remap[600];
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -257,7 +474,7 @@ int stat(const char *pathname, struct stat *buf) {
 
 int lstat(const char *pathname, struct stat *buf) {
     ensure_syms();
-    char remap[600];
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -266,7 +483,7 @@ int lstat(const char *pathname, struct stat *buf) {
 
 int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
     ensure_syms();
-    char remap[600];
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -275,7 +492,7 @@ int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
 
 int __xstat(int ver, const char *pathname, struct stat *buf) {
     ensure_syms();
-    char remap[600];
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -284,7 +501,7 @@ int __xstat(int ver, const char *pathname, struct stat *buf) {
 
 int __lxstat(int ver, const char *pathname, struct stat *buf) {
     ensure_syms();
-    char remap[600];
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -293,7 +510,7 @@ int __lxstat(int ver, const char *pathname, struct stat *buf) {
 
 int __fxstatat(int ver, int dirfd, const char *pathname, struct stat *buf, int flags) {
     ensure_syms();
-    char remap[600];
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -302,7 +519,7 @@ int __fxstatat(int ver, int dirfd, const char *pathname, struct stat *buf, int f
 
 int access(const char *pathname, int mode) {
     ensure_syms();
-    char remap[600];
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
@@ -311,11 +528,31 @@ int access(const char *pathname, int mode) {
 
 int faccessat(int dirfd, const char *pathname, int mode, int flags) {
     ensure_syms();
-    char remap[600];
+    char remap[640];
     int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
     if (act < 0) { errno = ENOENT; return -1; }
     const char *p = (act > 0) ? remap : pathname;
     return real_faccessat ? real_faccessat(dirfd, p, mode, flags) : -1;
+}
+
+ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
+    ensure_syms();
+    char remap[640];
+    int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
+    if (act < 0) { errno = ENOENT; return -1; }
+    const char *p = (act > 0) ? remap : pathname;
+    return real_readlink ? real_readlink(p, buf, bufsiz)
+                         : (ssize_t)syscall(__NR_readlinkat, AT_FDCWD, p, buf, bufsiz);
+}
+
+ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
+    ensure_syms();
+    char remap[640];
+    int act = maybe_remap_yonuxos_path(pathname, remap, sizeof(remap));
+    if (act < 0) { errno = ENOENT; return -1; }
+    const char *p = (act > 0) ? remap : pathname;
+    return real_readlinkat ? real_readlinkat(dirfd, p, buf, bufsiz)
+                           : (ssize_t)syscall(__NR_readlinkat, dirfd, p, buf, bufsiz);
 }
 
 int uname(struct utsname *buf) {
@@ -360,11 +597,6 @@ static const char *get_env_val(char *const envp[], const char *key) {
     return getenv(key);
 }
 
-static int file_is_executable(const char *path) {
-    ensure_syms();
-    return (real_access ? real_access(path, X_OK) : access(path, X_OK)) == 0;
-}
-
 static int rewrite_system_path(const char *in, const char *prefix, const char *glibc_prefix, char *out, size_t out_sz) {
     const char *base = NULL;
     if (strncmp(in, "/bin/", 5) == 0) {
@@ -378,11 +610,15 @@ static int rewrite_system_path(const char *in, const char *prefix, const char *g
 
     if (glibc_prefix && glibc_prefix[0] != '\0') {
         snprintf(out, out_sz, "%s/bin/%s", glibc_prefix, base);
-        if (file_is_executable(out)) return 1;
+        if (raw_path_executable(out)) return 1;
+        if (strcmp(base, "sh") == 0) {
+            snprintf(out, out_sz, "%s/bin/bash", glibc_prefix);
+            if (raw_path_executable(out)) return 1;
+        }
     }
     if (prefix && prefix[0] != '\0') {
         snprintf(out, out_sz, "%s/bin/%s", prefix, base);
-        if (file_is_executable(out)) return 1;
+        if (raw_path_executable(out)) return 1;
     }
     return 0;
 }
@@ -397,21 +633,6 @@ static int is_x86_64_elf(const char *path) {
     if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') return 0;
     uint16_t e_machine = (uint16_t)hdr[18] | ((uint16_t)hdr[19] << 8);
     return e_machine == 62; /* EM_X86_64 */
-}
-
-static int target_is_bionic_elf(const char *path) {
-    int fd = raw_open_ro(path);
-    if (fd < 0) return 0;
-    unsigned char buf[2048];
-    ssize_t n = read(fd, buf, sizeof(buf));
-    close(fd);
-    if (n < 64 || buf[0] != 0x7f || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') return 0;
-    const char *needle = "/system/bin/linker";
-    size_t nlen = strlen(needle);
-    for (ssize_t i = 0; i + (ssize_t)nlen <= n; ++i) {
-        if (memcmp(buf + i, needle, nlen) == 0) return 1;
-    }
-    return 0;
 }
 
 static int parse_shebang(const char *path, char *interp_out, size_t interp_sz, char *arg_out, size_t arg_sz) {
@@ -446,21 +667,13 @@ static int parse_shebang(const char *path, char *interp_out, size_t interp_sz, c
     return 1;
 }
 
-static int is_glibc_preload_entry(const char *tok, const char *glibc_prefix) {
-    if (!tok || tok[0] == '\0') return 0;
-    if (glibc_prefix && glibc_prefix[0] != '\0') {
-        size_t glen = strlen(glibc_prefix);
-        if (strncmp(tok, glibc_prefix, glen) == 0 && tok[glen] == '/') return 1;
-    }
-    if (strstr(tok, "libfakeroot_state.so") != NULL) return 1;
-    return 0;
-}
-
+/*
+ * Always strips LD_PRELOAD cleanly: Glibc shims (including libfakeroot_state.so) are loaded
+ * strictly via `$GLIBC_PREFIX/etc/ld.so.preload`, so Bionic child binaries never see Glibc .so files.
+ */
 static int build_sanitized_env(
     char *const envp[],
     const char *prefix,
-    const char *glibc_prefix,
-    int keep_glibc_preload,
     char **out_env,
     char *extra_buf,
     size_t extra_sz
@@ -468,62 +681,14 @@ static int build_sanitized_env(
     int idx = 0;
     int has_tmpdir = 0, has_xdg = 0, has_ssl = 0;
     size_t eoff = 0;
-    const char *orig_preload = NULL;
-    const char *fake_root_env = get_env_val(envp, "YONUX_FAKE_ROOT");
-    int want_fake_root = (keep_glibc_preload && fake_root_env && strcmp(fake_root_env, "1") == 0);
 
     if (envp) {
-        for (int i = 0; envp[i] != NULL && idx < MAX_ENVS - 6; ++i) {
-            if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) {
-                orig_preload = envp[i] + 11;
-                continue;
-            }
+        for (int i = 0; envp[i] != NULL && idx < MAX_ENVS - 5; ++i) {
+            if (strncmp(envp[i], "LD_PRELOAD=", 11) == 0) continue;
             if (strncmp(envp[i], "TMPDIR=", 7) == 0) has_tmpdir = 1;
             if (strncmp(envp[i], "XDG_RUNTIME_DIR=", 16) == 0) has_xdg = 1;
             if (strncmp(envp[i], "SSL_CERT_FILE=", 14) == 0) has_ssl = 1;
             out_env[idx++] = envp[i];
-        }
-    }
-
-    if (keep_glibc_preload) {
-        char filtered[1024];
-        filtered[0] = '\0';
-        size_t flen = 0;
-        int has_fr = 0;
-
-        if (orig_preload && orig_preload[0] != '\0') {
-            char copy[1024];
-            snprintf(copy, sizeof(copy), "%s", orig_preload);
-            char *saveptr = NULL;
-            for (char *tok = strtok_r(copy, ": ", &saveptr); tok != NULL; tok = strtok_r(NULL, ": ", &saveptr)) {
-                if (is_glibc_preload_entry(tok, glibc_prefix)) {
-                    size_t tlen = strlen(tok);
-                    if (flen + tlen + 2 < sizeof(filtered)) {
-                        if (flen > 0) filtered[flen++] = ':';
-                        memcpy(filtered + flen, tok, tlen);
-                        flen += tlen;
-                        filtered[flen] = '\0';
-                        if (strstr(tok, "libfakeroot_state.so") != NULL) has_fr = 1;
-                    }
-                }
-            }
-        }
-        if (want_fake_root && !has_fr && glibc_prefix && glibc_prefix[0] != '\0') {
-            char fr_path[512];
-            snprintf(fr_path, sizeof(fr_path), "%s/lib/libfakeroot_state.so", glibc_prefix);
-            if ((real_access ? real_access(fr_path, R_OK) : access(fr_path, R_OK)) == 0) {
-                size_t tlen = strlen(fr_path);
-                if (flen + tlen + 2 < sizeof(filtered)) {
-                    if (flen > 0) filtered[flen++] = ':';
-                    memcpy(filtered + flen, fr_path, tlen);
-                    flen += tlen;
-                    filtered[flen] = '\0';
-                }
-            }
-        }
-        if (flen > 0 && eoff + flen + 16 < extra_sz) {
-            int w = snprintf(extra_buf + eoff, extra_sz - eoff, "LD_PRELOAD=%s", filtered);
-            if (w > 0) { out_env[idx++] = extra_buf + eoff; eoff += (size_t)w + 1; }
         }
     }
 
@@ -559,11 +724,18 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
         glibc_prefix = default_glibc;
     }
 
-    char rewritten_path[512];
+    char rewritten_path[640];
     const char *target = pathname;
     if (rewrite_system_path(pathname, prefix, glibc_prefix, rewritten_path, sizeof(rewritten_path))) {
         target = rewritten_path;
+    } else if (is_yonuxos_mode() && strncmp(pathname, "/tmp/", 5) == 0) {
+        snprintf(rewritten_path, sizeof(rewritten_path), "%s/tmp/%s", prefix, pathname + 5);
+        target = rewritten_path;
     }
+
+    char *new_env[MAX_ENVS];
+    char env_extra[1024];
+    build_sanitized_env(envp, prefix, new_env, env_extra, sizeof(env_extra));
 
     /* Auto-dispatch EM_X86_64 binaries to Box64 without kernel binfmt_misc */
     int intercept_x64 = 0;
@@ -574,9 +746,6 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
     if (force && strcmp(force, "1") == 0) intercept_x64 = 1;
 #endif
 
-    char *new_env[MAX_ENVS];
-    char env_extra[2048];
-
     if (intercept_x64 && is_x86_64_elf(target)) {
         const char *box64 = get_env_val(envp, "BOX64_BIN");
         char box64_buf[600];
@@ -584,8 +753,6 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
             snprintf(box64_buf, sizeof(box64_buf), "%s/bin/box64", glibc_prefix);
             box64 = box64_buf;
         }
-        /* Preserve Glibc fake-root preload if active, strip Bionic preload */
-        build_sanitized_env(envp, prefix, glibc_prefix, !target_is_bionic_elf(box64), new_env, env_extra, sizeof(env_extra));
         char *new_argv[MAX_ARGS];
         int k = 0;
         new_argv[k++] = (char *)box64;
@@ -599,12 +766,10 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
         return real_execve(box64, new_argv, new_env);
     }
 
-    /* Rewrite shebangs pointing to /bin/* or /usr/bin/* */
+    /* Rewrite shebangs pointing to /bin/* or /usr/bin/* (incl. #!/bin/sh and #!/usr/bin/env ...) */
     char interp[256], interp_arg[256], new_interp[512];
     if (parse_shebang(target, interp, sizeof(interp), interp_arg, sizeof(interp_arg))) {
         if (rewrite_system_path(interp, prefix, glibc_prefix, new_interp, sizeof(new_interp))) {
-            int keep_glibc = !target_is_bionic_elf(new_interp);
-            build_sanitized_env(envp, prefix, glibc_prefix, keep_glibc, new_env, env_extra, sizeof(env_extra));
             char *new_argv[MAX_ARGS];
             int k = 0;
             new_argv[k++] = new_interp;
@@ -620,7 +785,5 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
         }
     }
 
-    int keep_glibc = !target_is_bionic_elf(target);
-    build_sanitized_env(envp, prefix, glibc_prefix, keep_glibc, new_env, env_extra, sizeof(env_extra));
     return real_execve(target, argv, new_env);
 }

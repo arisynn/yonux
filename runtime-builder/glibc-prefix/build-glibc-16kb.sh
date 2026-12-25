@@ -29,6 +29,7 @@ mkdir -p "${OUT_DIR}${YONUX_GLIBC_PREFIX}/etc"
 cat > "${OUT_DIR}${YONUX_GLIBC_PREFIX}/etc/ld.so.preload" <<EOF
 ${YONUX_GLIBC_PREFIX}/lib/libglibc_compat.so
 ${YONUX_GLIBC_PREFIX}/lib/libandroid-shmem.so
+${YONUX_GLIBC_PREFIX}/lib/libfakeroot_state.so
 EOF
 
 cat > "${OUT_DIR}${YONUX_GLIBC_PREFIX}/etc/nsswitch.conf" <<'EOF'

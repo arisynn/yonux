@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.2.1)'
+        description: 'Release tag (e.g. v0.2.2)'
         required: true
-        default: 'v0.2.1'
+        default: 'v0.2.2'
 
 permissions:
   contents: write
@@ -128,15 +128,14 @@ jobs:
           cat > /tmp/release_notes.md <<'NOTES_EOF'
           ## Yonux (`io.yonuxos`) — Dual-Flavor APK + Signed Runtime Packs
 
-          Automated verified build of Yonux (`io.yonuxos`) signed with the permanent release keystore (in-place upgrade from `v0.2.0+` without uninstall):
+          Automated verified build of Yonux (`io.yonuxos`) signed with the permanent release keystore (in-place upgrade from `v0.2.0` / `v0.2.1` without uninstall):
           - `sideloadApi28` (**Recommended**, `targetSdk = 28`) & `modernApi35` (`targetSdk = 35`) Release APKs — 16 KB ELF aligned, `zipalign -P 16` verified, Play Protect clean (no `BIND_ACCESSIBILITY_SERVICE` / `REQUEST_INSTALL_PACKAGES`)
-          - Bundled Ed25519-signed relocated `termux-pacman` bootstrap (`0` stale `/data/data/com.termux` refs, automatic in-place overlay upgrade, auto `pacman-key --init && --populate`)
-          - Multi-mirror `yonux-pkg` fallback (`ftp.agdsn.de` → `mirror.clarkson.edu` → `sync.termux-pacman.dev`, <= 8s timeout per mirror) & `pack-ctl` defaulting to `arisynn/yonux/releases/latest/download`
-          - Fixed `fake-root` (ABI-safe `LD_PRELOAD` preservation + Bionic `PT_INTERP` guard) + `sudo` shim (`-E`, `-u root`, `-s`, `--`)
-          - Fixed `grun` non-ELF `#!` script execution (`grun ldd --version`)
-          - New `yonuxos [--root]` clean Glibc-first Linux PC session (`YONUXOS_MODE=1`, `/etc/os-release` YonuxOS, scrubbed `uname -a`, `/proc/self/attr/current` -> `ENOENT`, no `/system/bin` in `$PATH`)
-          - 5 Ed25519-signed on-demand packs: `pack-glibc-arm64`, `pack-gpu-turnip-zink-arm64`, `pack-box64-arm64`, `driver-turnip-adrenotools-bionic`, `pack-x11-audio-virgl-bionic`
-          - `index.json`, `pubkey.hex`, and `SHA256SUMS.txt`
+          - **Zero Global `LD_PRELOAD` (Glibc ↔ Bionic ABI Isolation):** `libfakeroot_state.so` moved to Glibc `$GLIBC_PREFIX/etc/ld.so.preload` with zero-overhead conditional activation (`YONUX_FAKE_ROOT=1`) — calling Bionic binaries (`curl`, `tar`, `pacman`, `yonux-pkg`, `agy`) inside `yonuxos --root` never crashes with `libc.so.6 not found`
+          - **Level-1 `yonuxos` Virtual Paths (`libglibc_compat.so`):** transparent `/bin/sh`, `/usr/bin/env`, `/tmp/*`, `/etc/*` (`os-release`, `resolv.conf`, `hosts`, `passwd`, `group`, `ssl/certs`), and `/proc/self/status` `Uid: 0 / Gid: 0` synthesis via `memfd_create`
+          - **Clean Prompt & YonuxOS Branding:** fixed `argv[0] = -bash` (no more `--login-5.3$`), normalized `HOME`/`PWD` to `/data/data/io.yonuxos/files/home` (`~`), short mobile `PS1` (`yonux ~ $ `, `yonuxos ~ $ `, `root@yonuxos ~ # `), and YonuxOS MOTD without Termux leftovers
+          - **Terminal Fixes:** DECSET 2004 Bracketed Paste via `emulator.paste(text)` (multi-line paste into `agy`/TUIs no longer auto-submits) + full `More...` context menu (*Select URL*, *Share Transcript*, *Reset Terminal*, *Kill Process*, *Keep Screen On*, *Control Center*)
+          - **UI/UX Redesign & Direct Shizuku SDK:** density-aware (`dp`/`sp`) scrollable rounded tab bar (inline `×` close + long-press rename), 44 dp rounded Extra Keys pills, Control Center fixes (`yonux-pkg`, reactive GPU tier highlight), and direct Shizuku SDK integration (`Minta Izin Shizuku` + realtime UID 2000 bridge)
+          - 5 Ed25519-signed on-demand packs (`pack-glibc-arm64`, `pack-gpu-turnip-zink-arm64`, `pack-box64-arm64`, `driver-turnip-adrenotools-bionic`, `pack-x11-audio-virgl-bionic`), `index.json`, `pubkey.hex`, and `SHA256SUMS.txt`
           NOTES_EOF
           gh release delete "${TAG}" --yes >/dev/null 2>&1 || true
           gh release create "${TAG}" \

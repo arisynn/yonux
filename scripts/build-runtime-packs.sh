@@ -130,10 +130,15 @@ echo "=== Relocating bootstrap tree (/data/data/com.termux -> /data/data/io.yonu
 
 # Inject Yonux binaries, shims, and branded configuration
 mkdir -p "${BOOT_STAGE}/bin" "${BOOT_STAGE}/lib" "${BOOT_STAGE}/etc/pacman.d/gnupg" \
-         "${BOOT_STAGE}/glibc/bin" "${BOOT_STAGE}/glibc/lib" "${BOOT_STAGE}/glibc/etc" \
+         "${BOOT_STAGE}/glibc/bin" "${BOOT_STAGE}/glibc/lib" \
+         "${BOOT_STAGE}/glibc/etc/ssl/certs" \
          "${BOOT_STAGE}/tmp/.X11-unix" "${BOOT_STAGE}/tmp/runtime" \
          "${BOOT_STAGE}/var/cache/yonux-pkg" "${BOOT_STAGE}/var/lib/yonux-pkg"
 chmod 0700 "${BOOT_STAGE}/etc/pacman.d/gnupg"
+
+# Remove upstream Termux-branded login/second-stage profile scripts
+rm -f "${BOOT_STAGE}/etc/profile.d/01-termux-bootstrap-second-stage-fallback.sh" \
+      "${BOOT_STAGE}/etc/profile.d/init-termux-properties.sh"
 
 cp -f "${ARM64_TERMCTL}" "${BOOT_STAGE}/bin/termctl"
 chmod 0755 "${BOOT_STAGE}/bin/termctl"
@@ -146,11 +151,13 @@ ln -sf ../../bin/termctl "${BOOT_STAGE}/glibc/bin/yonuxos"
 cp -f "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build/libtermux_exec.so" "${BOOT_STAGE}/lib/libtermux_exec.so"
 cp -f "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build/libandroid-shmem.so" "${BOOT_STAGE}/lib/libandroid-shmem.so"
 cp -f "${ROOT_DIR}/runtime-builder/glibc-compat-preload/build/libglibc_compat.so" "${BOOT_STAGE}/glibc/lib/libglibc_compat.so"
+cp -f "${ROOT_DIR}/runtime-builder/android-shmem/build/libandroid-shmem.so" "${BOOT_STAGE}/glibc/lib/libandroid-shmem.so"
 cp -f "${ROOT_DIR}/runtime-builder/fake-root-shim/build/libfakeroot_state.so" "${BOOT_STAGE}/glibc/lib/libfakeroot_state.so"
 chmod 0755 \
   "${BOOT_STAGE}/lib/libtermux_exec.so" \
   "${BOOT_STAGE}/lib/libandroid-shmem.so" \
   "${BOOT_STAGE}/glibc/lib/libglibc_compat.so" \
+  "${BOOT_STAGE}/glibc/lib/libandroid-shmem.so" \
   "${BOOT_STAGE}/glibc/lib/libfakeroot_state.so"
 
 cp -f "${ROOT_DIR}/runtime-builder/bionic-bootstrap/pacman.conf" "${BOOT_STAGE}/etc/pacman.conf"
@@ -224,21 +231,65 @@ esac
 EOF
 chmod 0755 "${BOOT_STAGE}/bin/pkg"
 
+rm -f "${BOOT_STAGE}/etc/resolv.conf" "${BOOT_STAGE}/etc/motd" "${BOOT_STAGE}/etc/motd-playstore" "${BOOT_STAGE}/etc/motd.sh" "${BOOT_STAGE}/etc/bash.bashrc" "${BOOT_STAGE}/etc/profile"
 cat > "${BOOT_STAGE}/etc/resolv.conf" <<'EOF'
 nameserver 1.1.1.1
 nameserver 8.8.8.8
 EOF
 
+cat > "${BOOT_STAGE}/etc/motd" <<'EOF'
+YonuxOS v0.2.2 — Native Linux Terminal + X11 On-Demand (No PRoot / No Root)
+Quick: yonuxos --root | yonux-pkg | pack-ctl | x11-start | sudo
+EOF
+cp -f "${BOOT_STAGE}/etc/motd" "${BOOT_STAGE}/etc/motd-playstore"
+cat > "${BOOT_STAGE}/etc/motd.sh" <<'EOF'
+#!/data/data/io.yonuxos/files/usr/bin/bash
+if [ ! -f "${HOME}/.hushlogin" ] && [ -r "/data/data/io.yonuxos/files/usr/etc/motd" ]; then
+  cat "/data/data/io.yonuxos/files/usr/etc/motd"
+fi
+EOF
+chmod 0755 "${BOOT_STAGE}/etc/motd.sh"
+
+cat > "${BOOT_STAGE}/etc/bash.bashrc" <<'EOF'
+# YonuxOS interactive bash configuration
+shopt -s histappend histverify checkwinsize
+export HISTCONTROL=ignoreboth
+PROMPT_DIRTRIM=2
+
+if [ "${YONUXOS_MODE:-0}" = "1" ]; then
+  if [ "${YONUX_FAKE_ROOT:-0}" = "1" ]; then
+    PS1='\[\033[1;32m\]root@yonuxos\[\033[0m\] \[\033[1;34m\]\W\[\033[0m\] \[\033[1;32m\]#\[\033[0m\] '
+  else
+    PS1='\[\033[1;36m\]yonuxos\[\033[0m\] \[\033[1;34m\]\W\[\033[0m\] \[\033[1;36m\]$\[\033[0m\] '
+  fi
+else
+  PS1='\[\033[38;2;0;229;163m\]yonux\[\033[0m\] \[\033[38;2;139;148;158m\]\W\[\033[0m\] \[\033[38;2;0;229;163m\]$\[\033[0m\] '
+fi
+
+if [ -r "/data/data/io.yonuxos/files/usr/share/bash-completion/bash_completion" ]; then
+  . "/data/data/io.yonuxos/files/usr/share/bash-completion/bash_completion"
+fi
+EOF
+
 cat > "${BOOT_STAGE}/etc/profile" <<'EOF'
-# Yonux shell profile (io.yonuxos — exact 31-byte prefix)
+# YonuxOS login profile (io.yonuxos — exact 31-byte prefix)
 export PREFIX="/data/data/io.yonuxos/files/usr"
 export GLIBC_PREFIX="${PREFIX}/glibc"
 export HOME="/data/data/io.yonuxos/files/home"
 export TMPDIR="${PREFIX}/tmp"
 export XDG_RUNTIME_DIR="${TMPDIR}/runtime"
-export TERM="xterm-256color"
+export SSL_CERT_FILE="${PREFIX}/etc/tls/cert.pem"
+export CURL_CA_BUNDLE="${PREFIX}/etc/tls/cert.pem"
+export TERM="${TERM:-xterm-256color}"
 export COLORTERM="truecolor"
 export LANG="en_US.UTF-8"
+
+# Normalize legacy /data/user/0/... working dir to /data/data/io.yonuxos so bash shows `~`
+case "${PWD:-}" in
+  /data/user/0/io.yonuxos/files/home*)
+    cd "${HOME}${PWD#/data/user/0/io.yonuxos/files/home}" 2>/dev/null || true
+    ;;
+esac
 
 if [ "${YONUXOS_MODE:-0}" = "1" ]; then
   export PATH="${GLIBC_PREFIX}/bin:${HOME}/.local/bin:${PREFIX}/bin"
@@ -250,7 +301,11 @@ if [ ! -d "${PREFIX}/etc/pacman.d/gnupg" ]; then
   mkdir -p "${PREFIX}/etc/pacman.d/gnupg" && chmod 700 "${PREFIX}/etc/pacman.d/gnupg" 2>/dev/null || true
 fi
 
-if [ -t 1 ] && [ "${YONUX_FAILSAFE:-0}" != "1" ]; then
+if [ -n "${BASH_VERSION:-}" ] && [ -r "${PREFIX}/etc/bash.bashrc" ]; then
+  . "${PREFIX}/etc/bash.bashrc"
+fi
+
+if [ -t 1 ] && [ "${YONUX_FAILSAFE:-0}" != "1" ] && [ ! -f "${HOME}/.hushlogin" ]; then
   printf '\033[38;2;0;229;163m'
   printf ' __   __                      \n'
   printf ' \\ \\ / /__  _ __  _   ___  __ \n'
@@ -258,25 +313,28 @@ if [ -t 1 ] && [ "${YONUX_FAILSAFE:-0}" != "1" ]; then
   printf '   | | (_) | | | | |_| |>  <  \n'
   printf '   |_|\\___/|_| |_|\\__,_/_/\\_\\ \n'
   printf '\033[0m'
-  printf ' Yonux v0.2.1 — Native TUI-First Linux + X11 On-Demand (No PRoot / No Root)\n'
-  printf ' Linux PC Mode: yonuxos [--root] | sudo | grun | yonux-pkg | pack-ctl | x11-start\n\n'
+  if [ -r "${PREFIX}/etc/motd" ]; then
+    cat "${PREFIX}/etc/motd"
+  fi
+  printf '\n'
 fi
 EOF
 
 cat > "${BOOT_STAGE}/glibc/etc/ld.so.preload" <<'EOF'
 /data/data/io.yonuxos/files/usr/glibc/lib/libglibc_compat.so
 /data/data/io.yonuxos/files/usr/glibc/lib/libandroid-shmem.so
+/data/data/io.yonuxos/files/usr/glibc/lib/libfakeroot_state.so
 EOF
 
 cat > "${BOOT_STAGE}/glibc/etc/os-release" <<'EOF'
 NAME="YonuxOS"
 ID=yonuxos
 PRETTY_NAME="YonuxOS GNU/Linux (aarch64)"
-VERSION_ID="0.2.1"
+VERSION_ID="0.2.2"
 EOF
 
 cat > "${BOOT_STAGE}/glibc/etc/passwd" <<'EOF'
-root:x:0:0:root:/data/data/io.yonuxos/files/home:/data/data/io.yonuxos/files/usr/glibc/bin/bash
+root:x:0:0:root:/root:/bin/bash
 yonux:x:1000:1000:Yonux User:/data/data/io.yonuxos/files/home:/data/data/io.yonuxos/files/usr/glibc/bin/bash
 EOF
 
@@ -284,6 +342,15 @@ cat > "${BOOT_STAGE}/glibc/etc/group" <<'EOF'
 root:x:0:
 yonux:x:1000:
 EOF
+
+cat > "${BOOT_STAGE}/glibc/etc/hosts" <<'EOF'
+127.0.0.1 localhost yonuxos
+::1       localhost ip6-localhost ip6-loopback
+EOF
+
+cp -f "${BOOT_STAGE}/etc/resolv.conf" "${BOOT_STAGE}/glibc/etc/resolv.conf"
+ln -sf ../../../../etc/tls/cert.pem "${BOOT_STAGE}/glibc/etc/ssl/certs/ca-certificates.crt"
+ln -sf ../../../etc/tls/cert.pem "${BOOT_STAGE}/glibc/etc/ssl/cert.pem"
 
 cat > "${BOOT_STAGE}/glibc/etc/profile" <<'EOF'
 # YonuxOS Glibc-first login profile
@@ -293,14 +360,60 @@ export HOME="/data/data/io.yonuxos/files/home"
 export TMPDIR="${PREFIX}/tmp"
 export XDG_RUNTIME_DIR="${TMPDIR}/runtime"
 export SSL_CERT_FILE="${PREFIX}/etc/tls/cert.pem"
+export CURL_CA_BUNDLE="${PREFIX}/etc/tls/cert.pem"
+export REQUESTS_CA_BUNDLE="${PREFIX}/etc/tls/cert.pem"
+export GIT_SSL_CAINFO="${PREFIX}/etc/tls/cert.pem"
 export TERM="${TERM:-xterm-256color}"
 export COLORTERM="truecolor"
 export LANG="en_US.UTF-8"
 
+case "${PWD:-}" in
+  /data/user/0/io.yonuxos/files/home*)
+    cd "${HOME}${PWD#/data/user/0/io.yonuxos/files/home}" 2>/dev/null || true
+    ;;
+esac
+
 if [ "${YONUXOS_MODE:-0}" = "1" ]; then
   export PATH="${GLIBC_PREFIX}/bin:${HOME}/.local/bin:${PREFIX}/bin"
+  if [ "${YONUX_FAKE_ROOT:-0}" = "1" ]; then
+    export PS1='\[\033[1;32m\]root@yonuxos\[\033[0m\] \[\033[1;34m\]\W\[\033[0m\] \[\033[1;32m\]#\[\033[0m\] '
+  else
+    export PS1='\[\033[1;36m\]yonuxos\[\033[0m\] \[\033[1;34m\]\W\[\033[0m\] \[\033[1;36m\]$\[\033[0m\] '
+  fi
 else
   export PATH="${GLIBC_PREFIX}/bin:${PREFIX}/bin:/system/bin"
+fi
+
+if [ -n "${BASH_VERSION:-}" ] && [ -r "${GLIBC_PREFIX}/etc/bash.bashrc" ]; then
+  . "${GLIBC_PREFIX}/etc/bash.bashrc"
+fi
+EOF
+
+cat > "${BOOT_STAGE}/glibc/etc/bash.bashrc" <<'EOF'
+# YonuxOS interactive Glibc bash configuration
+[[ $- != *i* ]] && return
+shopt -s histappend histverify checkwinsize
+export HISTCONTROL=ignoreboth
+PROMPT_DIRTRIM=2
+
+case "${PWD:-}" in
+  /data/user/0/io.yonuxos/files/home*)
+    cd "/data/data/io.yonuxos/files/home${PWD#/data/user/0/io.yonuxos/files/home}" 2>/dev/null || true
+    ;;
+esac
+
+if [ "${YONUXOS_MODE:-0}" = "1" ]; then
+  if [ "${YONUX_FAKE_ROOT:-0}" = "1" ]; then
+    PS1='\[\033[1;32m\]root@yonuxos\[\033[0m\] \[\033[1;34m\]\W\[\033[0m\] \[\033[1;32m\]#\[\033[0m\] '
+  else
+    PS1='\[\033[1;36m\]yonuxos\[\033[0m\] \[\033[1;34m\]\W\[\033[0m\] \[\033[1;36m\]$\[\033[0m\] '
+  fi
+else
+  PS1='\[\033[38;2;0;229;163m\]yonux\[\033[0m\] \[\033[38;2;139;148;158m\]\W\[\033[0m\] \[\033[38;2;0;229;163m\]$\[\033[0m\] '
+fi
+
+if [ -r "/data/data/io.yonuxos/files/usr/glibc/share/bash-completion/bash_completion" ]; then
+  . "/data/data/io.yonuxos/files/usr/glibc/share/bash-completion/bash_completion"
 fi
 EOF
 
@@ -423,7 +536,7 @@ PYEOF
     # Preserve Yonux native Rust `bin/grun -> termctl` instead of upstream shell wrapper
     rm -f "${stage}/bin/grun"
     rmdir "${stage}/bin" 2>/dev/null || true
-    mkdir -p "${stage}/glibc/bin" "${stage}/glibc/lib" "${stage}/glibc/etc"
+    mkdir -p "${stage}/glibc/bin" "${stage}/glibc/lib" "${stage}/glibc/etc/ssl/certs"
     if [[ -e "${stage}/glibc/bin/bash" && ! -e "${stage}/glibc/bin/sh" ]]; then
       ln -sf bash "${stage}/glibc/bin/sh"
     fi
@@ -432,24 +545,47 @@ PYEOF
     cp -f "${ROOT_DIR}/runtime-builder/glibc-compat-preload/build/libglibc_compat.so" "${stage}/glibc/lib/"
     cp -f "${ROOT_DIR}/runtime-builder/android-shmem/build/libandroid-shmem.so" "${stage}/glibc/lib/"
     cp -f "${ROOT_DIR}/runtime-builder/fake-root-shim/build/libfakeroot_state.so" "${stage}/glibc/lib/"
+    rm -f "${stage}/glibc/etc/ld.so.preload" \
+      "${stage}/glibc/etc/os-release" \
+      "${stage}/glibc/etc/passwd" \
+      "${stage}/glibc/etc/group" \
+      "${stage}/glibc/etc/hosts" \
+      "${stage}/glibc/etc/resolv.conf" \
+      "${stage}/glibc/etc/profile" \
+      "${stage}/glibc/etc/bash.bashrc" \
+      "${stage}/glibc/etc/nsswitch.conf" \
+      "${stage}/glibc/etc/glibc-tunables.env" \
+      "${stage}/glibc/etc/ssl/certs/ca-certificates.crt" \
+      "${stage}/glibc/etc/ssl/cert.pem"
     cat > "${stage}/glibc/etc/ld.so.preload" <<'EOF'
 /data/data/io.yonuxos/files/usr/glibc/lib/libglibc_compat.so
 /data/data/io.yonuxos/files/usr/glibc/lib/libandroid-shmem.so
+/data/data/io.yonuxos/files/usr/glibc/lib/libfakeroot_state.so
 EOF
     cat > "${stage}/glibc/etc/os-release" <<'EOF'
 NAME="YonuxOS"
 ID=yonuxos
 PRETTY_NAME="YonuxOS GNU/Linux (aarch64)"
-VERSION_ID="0.2.1"
+VERSION_ID="0.2.2"
 EOF
     cat > "${stage}/glibc/etc/passwd" <<'EOF'
-root:x:0:0:root:/data/data/io.yonuxos/files/home:/data/data/io.yonuxos/files/usr/glibc/bin/bash
+root:x:0:0:root:/root:/bin/bash
 yonux:x:1000:1000:Yonux User:/data/data/io.yonuxos/files/home:/data/data/io.yonuxos/files/usr/glibc/bin/bash
 EOF
     cat > "${stage}/glibc/etc/group" <<'EOF'
 root:x:0:
 yonux:x:1000:
 EOF
+    cat > "${stage}/glibc/etc/hosts" <<'EOF'
+127.0.0.1 localhost yonuxos
+::1       localhost ip6-localhost ip6-loopback
+EOF
+    cat > "${stage}/glibc/etc/resolv.conf" <<'EOF'
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+EOF
+    ln -sf ../../../../etc/tls/cert.pem "${stage}/glibc/etc/ssl/certs/ca-certificates.crt"
+    ln -sf ../../../etc/tls/cert.pem "${stage}/glibc/etc/ssl/cert.pem"
     cat > "${stage}/glibc/etc/profile" <<'EOF'
 # YonuxOS Glibc-first login profile
 export PREFIX="/data/data/io.yonuxos/files/usr"
@@ -458,14 +594,59 @@ export HOME="/data/data/io.yonuxos/files/home"
 export TMPDIR="${PREFIX}/tmp"
 export XDG_RUNTIME_DIR="${TMPDIR}/runtime"
 export SSL_CERT_FILE="${PREFIX}/etc/tls/cert.pem"
+export CURL_CA_BUNDLE="${PREFIX}/etc/tls/cert.pem"
+export REQUESTS_CA_BUNDLE="${PREFIX}/etc/tls/cert.pem"
+export GIT_SSL_CAINFO="${PREFIX}/etc/tls/cert.pem"
 export TERM="${TERM:-xterm-256color}"
 export COLORTERM="truecolor"
 export LANG="en_US.UTF-8"
 
+case "${PWD:-}" in
+  /data/user/0/io.yonuxos/files/home*)
+    cd "${HOME}${PWD#/data/user/0/io.yonuxos/files/home}" 2>/dev/null || true
+    ;;
+esac
+
 if [ "${YONUXOS_MODE:-0}" = "1" ]; then
   export PATH="${GLIBC_PREFIX}/bin:${HOME}/.local/bin:${PREFIX}/bin"
+  if [ "${YONUX_FAKE_ROOT:-0}" = "1" ]; then
+    export PS1='\[\033[1;32m\]root@yonuxos\[\033[0m\] \[\033[1;34m\]\W\[\033[0m\] \[\033[1;32m\]#\[\033[0m\] '
+  else
+    export PS1='\[\033[1;36m\]yonuxos\[\033[0m\] \[\033[1;34m\]\W\[\033[0m\] \[\033[1;36m\]$\[\033[0m\] '
+  fi
 else
   export PATH="${GLIBC_PREFIX}/bin:${PREFIX}/bin:/system/bin"
+fi
+
+if [ -n "${BASH_VERSION:-}" ] && [ -r "${GLIBC_PREFIX}/etc/bash.bashrc" ]; then
+  . "${GLIBC_PREFIX}/etc/bash.bashrc"
+fi
+EOF
+    cat > "${stage}/glibc/etc/bash.bashrc" <<'EOF'
+# YonuxOS interactive Glibc bash configuration
+[[ $- != *i* ]] && return
+shopt -s histappend histverify checkwinsize
+export HISTCONTROL=ignoreboth
+PROMPT_DIRTRIM=2
+
+case "${PWD:-}" in
+  /data/user/0/io.yonuxos/files/home*)
+    cd "/data/data/io.yonuxos/files/home${PWD#/data/user/0/io.yonuxos/files/home}" 2>/dev/null || true
+    ;;
+esac
+
+if [ "${YONUXOS_MODE:-0}" = "1" ]; then
+  if [ "${YONUX_FAKE_ROOT:-0}" = "1" ]; then
+    PS1='\[\033[1;32m\]root@yonuxos\[\033[0m\] \[\033[1;34m\]\W\[\033[0m\] \[\033[1;32m\]#\[\033[0m\] '
+  else
+    PS1='\[\033[1;36m\]yonuxos\[\033[0m\] \[\033[1;34m\]\W\[\033[0m\] \[\033[1;36m\]$\[\033[0m\] '
+  fi
+else
+  PS1='\[\033[38;2;0;229;163m\]yonux\[\033[0m\] \[\033[38;2;139;148;158m\]\W\[\033[0m\] \[\033[38;2;0;229;163m\]$\[\033[0m\] '
+fi
+
+if [ -r "/data/data/io.yonuxos/files/usr/glibc/share/bash-completion/bash_completion" ]; then
+  . "/data/data/io.yonuxos/files/usr/glibc/share/bash-completion/bash_completion"
 fi
 EOF
     cat > "${stage}/glibc/etc/nsswitch.conf" <<'EOF'
@@ -508,7 +689,7 @@ PYEOF
   "${HOST_TERMCTL}" pack-ctl verify "${out_file}" "${sig_file}" "${PUBKEY_FILE}" --check-16kb
 }
 
-build_gpkg_pack "pack-glibc-arm64" "2.44-yonux2" \
+build_gpkg_pack "pack-glibc-arm64" "2.44-yonux3" \
   glibc linux-api-headers-glibc gcc-libs-glibc glibc-runner bash-glibc coreutils-glibc
 
 build_gpkg_pack "pack-gpu-turnip-zink-arm64" "24.2.6-yonux1" \
