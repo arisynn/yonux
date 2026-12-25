@@ -202,6 +202,16 @@ object PackManagerBridge {
             replaceSymlink(File(prefix, "glibc/etc/ssl/certs/ca-certificates.crt"), "../../../../etc/tls/cert.pem")
             replaceSymlink(File(prefix, "glibc/etc/ssl/cert.pem"), "../../../etc/tls/cert.pem")
 
+            // Ensure XKB data exists for Xlorie (in-place upgrade from v0.2.1 -> v0.2.2)
+            val xkbDst = File(prefix, "share/xkeyboard-config-2")
+            val xkbSrc = File(staging, "share/xkeyboard-config-2")
+            if (!xkbDst.isDirectory && xkbSrc.isDirectory) {
+                copyDirectoryRecursive(xkbSrc, xkbDst)
+            }
+            if (xkbDst.isDirectory && !File(prefix, "share/X11/xkb").exists()) {
+                replaceSymlink(File(prefix, "share/X11/xkb"), "../xkeyboard-config-2")
+            }
+
             // Remove stale Termux-branded profile.d scripts if present from earlier installs
             File(prefix, "etc/profile.d/01-termux-bootstrap-second-stage-fallback.sh").delete()
             File(prefix, "etc/profile.d/init-termux-properties.sh").delete()
@@ -245,6 +255,25 @@ object PackManagerBridge {
                 linkFile.delete()
             }
             Os.symlink(target, linkFile.absolutePath)
+        }
+    }
+
+    private fun copyDirectoryRecursive(srcDir: File, dstDir: File) {
+        dstDir.mkdirs()
+        val children = srcDir.listFiles() ?: return
+        for (child in children) {
+            val target = File(dstDir, child.name)
+            val linkTarget = runCatching { Os.readlink(child.absolutePath) }.getOrNull()
+            if (linkTarget != null) {
+                replaceSymlink(target, linkTarget)
+            } else if (child.isDirectory) {
+                copyDirectoryRecursive(child, target)
+            } else if (child.isFile) {
+                target.parentFile?.mkdirs()
+                child.inputStream().use { input ->
+                    target.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
         }
     }
 

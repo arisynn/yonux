@@ -302,6 +302,33 @@ public class CmdEntryPoint extends ICmdEntryInterface.Stub {
     private static void initEntryPoint() {
         ctx = createContext();
 
+        Throwable lastError = null;
+        try {
+            System.loadLibrary("Xlorie");
+            return;
+        } catch (Throwable t) {
+            lastError = t;
+        }
+
+        String nativeDir = System.getenv("YONUX_NATIVE_LIB_DIR");
+        if (nativeDir == null || nativeDir.isEmpty()) {
+            String prop = System.getProperty("java.library.path");
+            if (prop != null && !prop.isEmpty()) {
+                nativeDir = prop.split(":")[0];
+            }
+        }
+        if (nativeDir != null && !nativeDir.isEmpty()) {
+            java.io.File directSo = new java.io.File(nativeDir, "libXlorie.so");
+            if (directSo.isFile()) {
+                try {
+                    System.load(directSo.getAbsolutePath());
+                    return;
+                } catch (Throwable t) {
+                    lastError = t;
+                }
+            }
+        }
+
         String path = "lib/" + (android.os.Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS[0] : Build.SUPPORTED_32_BIT_ABIS[0]) + "/libXlorie.so";
         ClassLoader loader = CmdEntryPoint.class.getClassLoader();
         URL res = loader != null ? loader.getResource(path) : null;
@@ -309,11 +336,14 @@ public class CmdEntryPoint extends ICmdEntryInterface.Stub {
         if (libPath != null) {
             try {
                 System.load(libPath);
-            } catch (Exception e) {
-                Log.e("CmdEntryPoint", "Failed to dlopen " + libPath, e);
-                System.err.println("Failed to load native library.");
-                System.exit(134);
+                return;
+            } catch (Throwable t) {
+                lastError = t;
             }
         }
+
+        Log.e("CmdEntryPoint", "Failed to load libXlorie.so (nativeDir=" + nativeDir + ", libPath=" + libPath + ")", lastError);
+        System.err.println("Failed to load native library libXlorie.so: " + (lastError != null ? lastError.toString() : "not found"));
+        System.exit(134);
     }
 }

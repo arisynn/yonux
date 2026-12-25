@@ -18,4 +18,8 @@ object PtyNative {
     external fun waitFor(pid: Int): Int
     external fun sendSignal(pid: Int, sig: Int)
     external fun closeFd(fd: Int)
+
+    external fun bindAndListenUnixSocket(path: String, backlog: Int): Int
+    external fun acceptUnixSocket(listenFd: Int): Int
+    external fun shutdownAndCloseFd(fd: Int)
 }

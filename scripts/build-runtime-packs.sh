@@ -97,33 +97,38 @@ with zipfile.ZipFile(zip_path, "r") as zf:
         print(f"Materialized {count} symlinks from SYMLINKS.txt")
 PYEOF
 
-# Install patchelf from termux-pacman main repo (mirror fallback)
+# Install patchelf (main) and xkeyboard-config (x11, ~384 KB, 0 deps) for Xlorie XKB support
 python3 - "${CACHE_DIR}" "${BOOT_STAGE}" "${HOST_TERMCTL}" <<'PYEOF'
 import hashlib, json, os, subprocess, sys, urllib.request
 cache, dest, termctl = sys.argv[1], sys.argv[2], sys.argv[3]
-idx = json.loads(open(os.path.join(cache, "main.json")).read())
-entry = idx["patchelf"]
-fn = entry["FILENAME"]
-pkg_path = os.path.join(cache, fn)
-if not os.path.exists(pkg_path):
-    last_err = None
-    for m in ("https://ftp.agdsn.de/termux-pacman", "https://mirror.clarkson.edu/termux-pacman", "https://sync.termux-pacman.dev"):
-        try:
-            url = f"{m}/main/aarch64/{fn}"
-            print(f"Downloading main/patchelf -> {fn} ({m})")
-            with urllib.request.urlopen(url, timeout=15) as r, open(pkg_path + ".part", "wb") as w:
-                w.write(r.read())
-            os.replace(pkg_path + ".part", pkg_path)
-            last_err = None
-            break
-        except Exception as e:
-            last_err = e
-    if last_err is not None:
-        raise last_err
-actual = hashlib.sha256(open(pkg_path, "rb").read()).hexdigest()
-assert actual.lower() == entry["SHA256SUM"].lower(), f"SHA256 mismatch for {fn}"
-subprocess.check_call([termctl, "extract-pkg", pkg_path, dest])
+for repo, pkg_name in (("main", "patchelf"), ("x11", "xkeyboard-config")):
+    idx = json.loads(open(os.path.join(cache, f"{repo}.json")).read())
+    entry = idx[pkg_name]
+    fn = entry["FILENAME"]
+    pkg_path = os.path.join(cache, fn)
+    if not os.path.exists(pkg_path):
+        last_err = None
+        for m in ("https://ftp.agdsn.de/termux-pacman", "https://mirror.clarkson.edu/termux-pacman", "https://sync.termux-pacman.dev"):
+            try:
+                url = f"{m}/{repo}/aarch64/{fn}"
+                print(f"Downloading {repo}/{pkg_name} -> {fn} ({m})")
+                with urllib.request.urlopen(url, timeout=15) as r, open(pkg_path + ".part", "wb") as w:
+                    w.write(r.read())
+                os.replace(pkg_path + ".part", pkg_path)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+        if last_err is not None:
+            raise last_err
+    actual = hashlib.sha256(open(pkg_path, "rb").read()).hexdigest()
+    assert actual.lower() == entry["SHA256SUM"].lower(), f"SHA256 mismatch for {fn}"
+    subprocess.check_call([termctl, "extract-pkg", pkg_path, dest])
 PYEOF
+if [[ -d "${BOOT_STAGE}/share/xkeyboard-config-2" && ! -e "${BOOT_STAGE}/share/X11/xkb" ]]; then
+  mkdir -p "${BOOT_STAGE}/share/X11"
+  ln -sf ../xkeyboard-config-2 "${BOOT_STAGE}/share/X11/xkb"
+fi
 
 echo "=== Relocating bootstrap tree (/data/data/com.termux -> /data/data/io.yonuxos) ==="
 "${HOST_TERMCTL}" relocate "${BOOT_STAGE}"
@@ -782,7 +787,36 @@ for n in order:
     actual = hashlib.sha256(open(pkg_path, "rb").read()).hexdigest()
     assert actual.lower() == e["SHA256SUM"].lower(), f"SHA256 mismatch for {fn}"
     subprocess.check_call([termctl, "extract-pkg", pkg_path, dest])
+
+# Also bundle xkeyboard-config (x11 repo) so $PREFIX/share/X11/xkb is guaranteed available for Xlorie
+x11_idx = json.loads(open(os.path.join(cache, "x11.json")).read())
+if "xkeyboard-config" in x11_idx:
+    xe = x11_idx["xkeyboard-config"]
+    xfn = xe["FILENAME"]
+    xpkg = os.path.join(cache, xfn)
+    if not os.path.exists(xpkg):
+        last_err = None
+        for m in ("https://ftp.agdsn.de/termux-pacman", "https://mirror.clarkson.edu/termux-pacman", "https://sync.termux-pacman.dev"):
+            try:
+                url = f"{m}/x11/aarch64/{xfn}"
+                print(f"  Downloading x11/xkeyboard-config ({xe['CSIZE']} bytes) from {m}...")
+                with urllib.request.urlopen(url, timeout=25) as r, open(xpkg + ".part", "wb") as w:
+                    w.write(r.read())
+                os.replace(xpkg + ".part", xpkg)
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
+    actual = hashlib.sha256(open(xpkg, "rb").read()).hexdigest()
+    assert actual.lower() == xe["SHA256SUM"].lower(), f"SHA256 mismatch for {xfn}"
+    subprocess.check_call([termctl, "extract-pkg", xpkg, dest])
 PYEOF
+if [[ -d "${AUDIO_VIRGL_STAGE}/share/xkeyboard-config-2" && ! -e "${AUDIO_VIRGL_STAGE}/share/X11/xkb" ]]; then
+  mkdir -p "${AUDIO_VIRGL_STAGE}/share/X11"
+  ln -sf ../xkeyboard-config-2 "${AUDIO_VIRGL_STAGE}/share/X11/xkb"
+fi
 
 mkdir -p "${AUDIO_VIRGL_STAGE}/etc/pulse"
 cat > "${AUDIO_VIRGL_STAGE}/etc/pulse/default.pa" <<'EOF'
@@ -808,7 +842,7 @@ PYEOF
 AV_OUT="${PACKS_OUT}/pack-x11-audio-virgl-bionic.tar.zst"
 AV_SIG="${PACKS_OUT}/pack-x11-audio-virgl-bionic.sig"
 tar -C "${AUDIO_VIRGL_STAGE}" -cf - . | zstd -12 -T0 -f -o "${AV_OUT}"
-"${HOST_TERMCTL}" pack-ctl sign "${AV_OUT}" "pack-x11-audio-virgl-bionic" "17.0-virgl1.3-yonux1" "${SECRET_FILE}" "${AV_SIG}"
+"${HOST_TERMCTL}" pack-ctl sign "${AV_OUT}" "pack-x11-audio-virgl-bionic" "17.0-virgl1.3-yonux2" "${SECRET_FILE}" "${AV_SIG}"
 "${HOST_TERMCTL}" pack-ctl verify "${AV_OUT}" "${AV_SIG}" "${PUBKEY_FILE}" --check-16kb
 
 echo "=== Step 5: Generating dist/packs/index.json ==="

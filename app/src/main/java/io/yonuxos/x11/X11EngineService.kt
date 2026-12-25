@@ -136,70 +136,119 @@ class X11EngineService : Service() {
 
     /**
      * Spawns the real `termux-x11` Xorg DDX server (`com.termux.x11.CmdEntryPoint`) using
-     * `/system/bin/app_process` with our APK as `CLASSPATH`. `CmdEntryPoint` loads `libXlorie.so`,
-     * binds `$TMPDIR/.X11-unix/X<displayNum>`, and broadcasts its `ICmdEntryInterface` binder
-     * straight to `LorieApp.Receiver` inside this same `:x11` process.
+     * `/system/bin/app_process64` with `-Djava.library.path=$nativeDir` and our APK as `CLASSPATH`.
+     * `CmdEntryPoint` loads `libXlorie.so`, binds `$TMPDIR/.X11-unix/X<displayNum>`, and broadcasts
+     * its `ICmdEntryInterface` binder straight to `LorieApp.Receiver` inside this same `:x11` process.
+     * All stdout/stderr and launch diagnostics are mirrored to `$PREFIX/tmp/xlorie.log`.
      */
     private fun startRealLorieXorg(socketDir: String, displayNum: Int): Boolean {
-        if (xorgProcess?.isAlive == true) return true
+        val prefix = PackManagerBridge.prefixDir(this)
+        val canonicalTmpDir = File(prefix, "tmp").apply { mkdirs() }
+        val effectiveTmpDir = if (socketDir.isNotBlank() && File(socketDir).isDirectory) {
+            File(socketDir)
+        } else {
+            canonicalTmpDir
+        }
+        val x11UnixDir = File(effectiveTmpDir, ".X11-unix").apply { mkdirs() }
+        val displaySock = File(x11UnixDir, "X$displayNum")
 
-        val x11UnixDir = File(socketDir, ".X11-unix").apply { mkdirs() }
-        val staleSock = File(x11UnixDir, "X$displayNum")
-        if (staleSock.exists()) {
-            runCatching { staleSock.delete() }
+        if (xorgProcess?.isAlive == true && displaySock.exists()) {
+            return true
+        }
+        if (xorgProcess?.isAlive == true) {
+            runCatching { xorgProcess?.destroyForcibly() }
+            xorgProcess = null
+        }
+        if (displaySock.exists()) {
+            runCatching { displaySock.delete() }
         }
 
         val apkPath = applicationInfo.sourceDir
         val nativeDir = applicationInfo.nativeLibraryDir
-        val prefix = PackManagerBridge.prefixDir(this)
-        val xkbRoot = File(prefix, "share/X11/xkb")
+        val logFile = File(effectiveTmpDir, "xlorie.log")
+        val xkbRoot = listOf(
+            File(prefix, "share/X11/xkb"),
+            File(prefix, "share/xkeyboard-config-2"),
+            File(prefix, "glibc/share/X11/xkb"),
+            File(prefix, "glibc/share/xkeyboard-config-2")
+        ).firstOrNull { it.isDirectory }
+
         val appProcess = listOf("/system/bin/app_process64", "/system/bin/app_process")
             .firstOrNull { File(it).canExecute() } ?: "/system/bin/app_process"
+
+        fun appendLog(msg: String) {
+            Log.i(TAG, "[Xlorie] $msg")
+            runCatching { logFile.appendText("$msg\n") }
+        }
+
+        runCatching {
+            logFile.parentFile?.mkdirs()
+            logFile.writeText(
+                "=== Yonux Xlorie launch :$displayNum ===\n" +
+                    "appProcess=$appProcess\n" +
+                    "apkPath=$apkPath\n" +
+                    "nativeDir=$nativeDir\n" +
+                    "TMPDIR=${effectiveTmpDir.absolutePath}\n" +
+                    "XKB_CONFIG_ROOT=${xkbRoot?.absolutePath ?: "<MISSING>"}\n"
+            )
+        }
+
+        if (xkbRoot == null) {
+            appendLog("ERROR: XKB data missing (${prefix.absolutePath}/share/X11/xkb & ${prefix.absolutePath}/share/xkeyboard-config-2). Run: pack-ctl fetch audio-virgl or yonux-pkg install xkeyboard-config")
+            return false
+        }
 
         return runCatching {
             val pb = ProcessBuilder(
                 appProcess,
+                "-Djava.library.path=$nativeDir",
                 "/",
                 "com.termux.x11.CmdEntryPoint",
                 ":$displayNum"
             )
+            pb.directory(effectiveTmpDir)
             val env = pb.environment()
             env["CLASSPATH"] = apkPath
-            env["TMPDIR"] = socketDir
+            env["TMPDIR"] = effectiveTmpDir.absolutePath
             env["LD_LIBRARY_PATH"] = nativeDir
+            env["YONUX_NATIVE_LIB_DIR"] = nativeDir
             env["PREFIX"] = prefix.absolutePath
-            if (xkbRoot.isDirectory) {
-                env["XKB_CONFIG_ROOT"] = xkbRoot.absolutePath
-            }
+            env["XKB_CONFIG_ROOT"] = xkbRoot.absolutePath
+            env.remove("LD_PRELOAD")
             pb.redirectErrorStream(true)
             val proc = pb.start()
             xorgProcess = proc
 
-            // Drain Xorg stdout/stderr to logcat without blocking the server.
+            // Mirror all CmdEntryPoint stdout/stderr to both logcat and $PREFIX/tmp/xlorie.log.
             Thread({
                 runCatching {
                     proc.inputStream.bufferedReader().useLines { lines ->
-                        lines.forEach { Log.i(TAG, "[Xlorie] $it") }
+                        lines.forEach { line -> appendLog(line) }
                     }
                 }
             }, "YonuxXlorieLog").apply { isDaemon = true; start() }
 
-            // Wait briefly for socket creation or early failure.
-            val deadline = System.currentTimeMillis() + 2500L
+            // Wait up to 4 seconds for .X11-unix/X<displayNum> creation or early exit.
+            val deadline = System.currentTimeMillis() + 4000L
             while (System.currentTimeMillis() < deadline) {
                 if (!proc.isAlive) {
-                    Log.e(TAG, "CmdEntryPoint exited early with code=${proc.exitValue()}")
+                    val code = runCatching { proc.exitValue() }.getOrDefault(-1)
+                    appendLog("ERROR: CmdEntryPoint exited early with code=$code")
                     return@runCatching false
                 }
-                if (staleSock.exists()) {
-                    Log.i(TAG, "Real Xorg Lorie listening at ${staleSock.absolutePath}")
+                if (displaySock.exists()) {
+                    appendLog("READY: Real Xorg Lorie listening at ${displaySock.absolutePath}")
                     return@runCatching true
                 }
                 Thread.sleep(50)
             }
-            proc.isAlive
+            if (!displaySock.exists()) {
+                appendLog("ERROR: Timed out waiting for ${displaySock.absolutePath} (alive=${proc.isAlive})")
+                return@runCatching false
+            }
+            true
         }.getOrElse { err ->
-            Log.e(TAG, "Failed spawning real CmdEntryPoint Xorg server", err)
+            appendLog("ERROR: Failed spawning CmdEntryPoint: ${err.stackTraceToString()}")
             false
         }
     }

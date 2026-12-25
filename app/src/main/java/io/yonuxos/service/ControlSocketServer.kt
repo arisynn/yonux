@@ -1,26 +1,31 @@
 package io.yonuxos.service
 
-import android.net.LocalServerSocket
-import android.net.LocalSocket
-import android.net.LocalSocketAddress
+import android.os.ParcelFileDescriptor
+import android.util.Log
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Listens on `$PREFIX/tmp/control.sock` (filesystem Unix Domain Socket) for JSON commands
- * emitted by the Rust `yonuxctl` / `termctl` multicall binary.
+ * Listens on `$PREFIX/tmp/control.sock` (real POSIX listening `AF_UNIX` `SOCK_STREAM` socket
+ * created via `socket() + bind() + chmod(0600) + listen(16)` in `libyonux_pty.so`) for JSON
+ * commands emitted by the Rust `yonuxctl` / `termctl` multicall binary (`x11-start`, `x11-stop`,
+ * `as-shell`, `gpu-driver`, `fix-phantom-killer`).
  */
 class ControlSocketServer(
     private val socketFile: File,
     private val handler: (JSONObject) -> JSONObject
 ) {
     private val running = AtomicBoolean(false)
-    private var serverSocket: LocalServerSocket? = null
+    private val listenFd = AtomicInteger(-1)
     private val executor = Executors.newCachedThreadPool()
 
     fun start() {
@@ -28,47 +33,55 @@ class ControlSocketServer(
         executor.execute {
             try {
                 socketFile.parentFile?.mkdirs()
-                if (socketFile.exists()) socketFile.delete()
-                val bindSocket = LocalSocket()
-                bindSocket.bind(
-                    LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM)
-                )
-                val server = LocalServerSocket(bindSocket.fileDescriptor)
-                serverSocket = server
+                val fd = PtyNative.bindAndListenUnixSocket(socketFile.absolutePath, 16)
+                if (fd < 0) {
+                    Log.e(TAG, "Failed binding/listening on ${socketFile.absolutePath} (err=${-fd})")
+                    running.set(false)
+                    return@execute
+                }
+                listenFd.set(fd)
+                Log.i(TAG, "Listening on ${socketFile.absolutePath} (fd=$fd)")
 
                 while (running.get()) {
-                    val client = try {
-                        server.accept()
-                    } catch (_: Throwable) {
-                        if (!running.get()) break else continue
+                    val clientFd = PtyNative.acceptUnixSocket(fd)
+                    if (clientFd < 0) {
+                        if (!running.get()) break
+                        val err = -clientFd
+                        Log.w(TAG, "accept() returned errno=$err on ${socketFile.absolutePath}")
+                        if (err == 9 /* EBADF */ || err == 22 /* EINVAL */) break
+                        continue
                     }
-                    executor.execute { handleClient(client) }
+                    executor.execute { handleClientFd(clientFd) }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.e(TAG, "ControlSocketServer loop terminated: ${t.message}", t)
                 running.set(false)
             }
         }
     }
 
-    private fun handleClient(client: LocalSocket) {
-        client.use { sock ->
+    private fun handleClientFd(clientFd: Int) {
+        val pfd = ParcelFileDescriptor.adoptFd(clientFd)
+        pfd.use { descriptor ->
+            val fd = descriptor.fileDescriptor
             try {
-                val reader = BufferedReader(InputStreamReader(sock.inputStream))
+                val reader = BufferedReader(InputStreamReader(FileInputStream(fd), StandardCharsets.UTF_8))
                 val line = reader.readLine() ?: return
                 val req = JSONObject(line)
                 val resp = handler(req)
-                val writer = OutputStreamWriter(sock.outputStream)
+                val writer = OutputStreamWriter(FileOutputStream(fd), StandardCharsets.UTF_8)
                 writer.write(resp.toString())
                 writer.write("\n")
                 writer.flush()
             } catch (t: Throwable) {
+                Log.w(TAG, "Control request handling error: ${t.message}", t)
                 runCatching {
                     val err = JSONObject().apply {
                         put("ok", false)
                         put("message", t.message ?: "control error")
                         put("exit_code", 1)
                     }
-                    val writer = OutputStreamWriter(sock.outputStream)
+                    val writer = OutputStreamWriter(FileOutputStream(fd), StandardCharsets.UTF_8)
                     writer.write(err.toString())
                     writer.write("\n")
                     writer.flush()
@@ -79,9 +92,15 @@ class ControlSocketServer(
 
     fun stop() {
         if (!running.getAndSet(false)) return
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+        val fd = listenFd.getAndSet(-1)
+        if (fd >= 0) {
+            runCatching { PtyNative.shutdownAndCloseFd(fd) }
+        }
         runCatching { socketFile.delete() }
         executor.shutdownNow()
+    }
+
+    companion object {
+        private const val TAG = "YonuxControlSock"
     }
 }

@@ -147,7 +147,9 @@ bool lorieStartServer(int serverArgc, char** serverArgv, JavaVM* javaVm, const l
         unsetenv("TMPDIR");
 
     if (!getenv("TMPDIR")) {
-        if (access("/tmp", F_OK) == 0)
+        if (access("/data/data/io.yonuxos/files/usr/tmp", F_OK) == 0)
+            setenv("TMPDIR", "/data/data/io.yonuxos/files/usr/tmp", 1);
+        else if (access("/tmp", F_OK) == 0)
             setenv("TMPDIR", "/tmp", 1);
         else if (access("/data/data/com.termux/files/usr/tmp", F_OK) == 0)
             setenv("TMPDIR", "/data/data/com.termux/files/usr/tmp", 1);
@@ -192,17 +194,35 @@ bool lorieStartServer(int serverArgc, char** serverArgv, JavaVM* javaVm, const l
     }
 
     if (!getenv("XKB_CONFIG_ROOT")) {
-        // chroot case
         const char *root_dir = dirname(getenv("TMPDIR"));
-        char current_path[1024] = {0};
-        snprintf(current_path, sizeof(current_path), "%s/usr/share/X11/xkb", root_dir);
-        if (access(current_path, F_OK) == 0)
-            setenv("XKB_CONFIG_ROOT", current_path, 1);
+        const char *rel_candidates[] = {
+            "/share/X11/xkb",
+            "/share/xkeyboard-config-2",
+            "/glibc/share/X11/xkb",
+            "/glibc/share/xkeyboard-config-2",
+            "/usr/share/X11/xkb",
+            nullptr
+        };
+        for (int i = 0; rel_candidates[i]; i++) {
+            char current_path[1024] = {0};
+            snprintf(current_path, sizeof(current_path), "%s%s", root_dir, rel_candidates[i]);
+            if (access(current_path, F_OK) == 0) {
+                setenv("XKB_CONFIG_ROOT", current_path, 1);
+                break;
+            }
+        }
     }
 
     if (!getenv("XKB_CONFIG_ROOT")) {
+        // Yonux case
+        if (access("/data/data/io.yonuxos/files/usr/share/X11/xkb", F_OK) == 0)
+            setenv("XKB_CONFIG_ROOT", "/data/data/io.yonuxos/files/usr/share/X11/xkb", 1);
+        else if (access("/data/data/io.yonuxos/files/usr/share/xkeyboard-config-2", F_OK) == 0)
+            setenv("XKB_CONFIG_ROOT", "/data/data/io.yonuxos/files/usr/share/xkeyboard-config-2", 1);
+        else if (access("/data/data/io.yonuxos/files/usr/glibc/share/X11/xkb", F_OK) == 0)
+            setenv("XKB_CONFIG_ROOT", "/data/data/io.yonuxos/files/usr/glibc/share/X11/xkb", 1);
         // proot case
-        if (access("/usr/share/xkeyboard-config-2", F_OK) == 0)
+        else if (access("/usr/share/xkeyboard-config-2", F_OK) == 0)
             setenv("XKB_CONFIG_ROOT", "/usr/share/xkeyboard-config-2", 1);
         else if (access("/usr/share/X11/xkb", F_OK) == 0)
             setenv("XKB_CONFIG_ROOT", "/usr/share/X11/xkb", 1);

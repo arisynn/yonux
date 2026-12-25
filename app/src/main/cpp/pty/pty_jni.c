@@ -1,14 +1,22 @@
+#define _GNU_SOURCE
+#include <android/log.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <pty.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+
+#define YONUX_SOCK_TAG "YonuxControlSock"
 
 static void set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD);
@@ -150,4 +158,82 @@ Java_io_yonuxos_service_PtyNative_closeFd(
     JNIEnv *env, jclass clazz, jint fd) {
     (void)env; (void)clazz;
     if (fd >= 0) close(fd);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_yonuxos_service_PtyNative_bindAndListenUnixSocket(
+    JNIEnv *env, jclass clazz, jstring path_j, jint backlog) {
+    (void)clazz;
+    if (!path_j) return -EINVAL;
+    const char *path = (*env)->GetStringUTFChars(env, path_j, NULL);
+    if (!path) return -ENOMEM;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        __android_log_print(ANDROID_LOG_ERROR, YONUX_SOCK_TAG, "Socket path too long: %s", path);
+        (*env)->ReleaseStringUTFChars(env, path_j, path);
+        return -ENAMETOOLONG;
+    }
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        int err = errno;
+        __android_log_print(ANDROID_LOG_ERROR, YONUX_SOCK_TAG, "socket(AF_UNIX) failed: %s", strerror(err));
+        (*env)->ReleaseStringUTFChars(env, path_j, path);
+        return -err;
+    }
+
+    (void)unlink(path);
+    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(addr.sun_path) + 1);
+    if (bind(fd, (struct sockaddr *)&addr, addr_len) != 0) {
+        int err = errno;
+        __android_log_print(ANDROID_LOG_ERROR, YONUX_SOCK_TAG, "bind(%s) failed: %s", path, strerror(err));
+        close(fd);
+        (*env)->ReleaseStringUTFChars(env, path_j, path);
+        return -err;
+    }
+
+    (void)chmod(path, 0600);
+
+    int qlen = backlog > 0 ? (int)backlog : 16;
+    if (listen(fd, qlen) != 0) {
+        int err = errno;
+        __android_log_print(ANDROID_LOG_ERROR, YONUX_SOCK_TAG, "listen(%s, %d) failed: %s", path, qlen, strerror(err));
+        close(fd);
+        (void)unlink(path);
+        (*env)->ReleaseStringUTFChars(env, path_j, path);
+        return -err;
+    }
+
+    __android_log_print(ANDROID_LOG_INFO, YONUX_SOCK_TAG, "Bound and listening AF_UNIX socket %s (fd=%d)", path, fd);
+    (*env)->ReleaseStringUTFChars(env, path_j, path);
+    return (jint)fd;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_yonuxos_service_PtyNative_acceptUnixSocket(
+    JNIEnv *env, jclass clazz, jint listen_fd) {
+    (void)env; (void)clazz;
+    if (listen_fd < 0) return -EBADF;
+    for (;;) {
+        int client_fd = accept4((int)listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (client_fd >= 0) {
+            return (jint)client_fd;
+        }
+        if (errno == EINTR) continue;
+        return -errno;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_io_yonuxos_service_PtyNative_shutdownAndCloseFd(
+    JNIEnv *env, jclass clazz, jint fd) {
+    (void)env; (void)clazz;
+    if (fd >= 0) {
+        (void)shutdown((int)fd, SHUT_RDWR);
+        (void)close((int)fd);
+    }
 }

@@ -56,33 +56,47 @@ class TerminalForegroundService : Service() {
         private set
     private var x11Bound = false
     private var pendingX11Start: JSONObject? = null
+    @Volatile
+    private var pendingX11Latch: java.util.concurrent.CountDownLatch? = null
+    @Volatile
+    private var pendingX11Ok: Boolean = false
     private var x11ClientProcess: java.lang.Process? = null
 
     private val x11Connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             x11Service = IX11EngineService.Stub.asInterface(service)
             val pending = pendingX11Start
+            val latch = pendingX11Latch
             pendingX11Start = null
             if (pending != null) {
-                val tmpDir = File(PackManagerBridge.prefixDir(this@TerminalForegroundService), "tmp")
-                val gpu = pending.optString("gpu", "auto")
-                val dpi = pending.optInt("dpi", 240)
-                val cmd = pending.optString("cmd", "openbox")
-                val ok = runCatching {
-                    x11Service?.startServer(tmpDir.absolutePath, 0, 1280, 720, dpi, gpu) ?: false
-                }.getOrDefault(false)
-                if (ok) {
-                    onX11StateChanged?.invoke(true, "X11 :0")
-                    launchLorieX11Activity()
-                    spawnX11ClientAsync(cmd)
-                    updateNotification()
-                }
+                // Run startServer() off the main thread so bindService/onServiceConnected never blocks UI.
+                Thread({
+                    val tmpDir = File(PackManagerBridge.prefixDir(this@TerminalForegroundService), "tmp")
+                    val gpu = pending.optString("gpu", "auto")
+                    val dpi = pending.optInt("dpi", 240)
+                    val cmd = pending.optString("cmd", "openbox")
+                    val ok = runCatching {
+                        x11Service?.startServer(tmpDir.absolutePath, 0, 1280, 720, dpi, gpu) ?: false
+                    }.getOrDefault(false)
+                    pendingX11Ok = ok
+                    if (ok) {
+                        onX11StateChanged?.invoke(true, "X11 :0")
+                        launchLorieX11Activity()
+                        spawnX11ClientAsync(cmd)
+                        updateNotification()
+                    }
+                    latch?.countDown()
+                }, "YonuxX11Start").apply { isDaemon = true; start() }
+            } else {
+                latch?.countDown()
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             x11Service = null
             x11Bound = false
+            pendingX11Ok = false
+            pendingX11Latch?.countDown()
             stopX11ClientProcess()
             onX11StateChanged?.invoke(false, "")
             updateNotification()
@@ -284,13 +298,18 @@ class TerminalForegroundService : Service() {
 
                 val bash = File(prefix, "bin/bash")
                 val shell = if (bash.canExecute()) bash.absolutePath else "/system/bin/sh"
+                val clientLog = File(tmpDir, "x11-client.log")
+                runCatching { clientLog.writeText("=== X11 client: $trimmed (DISPLAY=:0) ===\n") }
                 val pb = ProcessBuilder(shell, "-c", trimmed).directory(home)
                 val env = pb.environment()
                 env["PREFIX"] = prefix.absolutePath
                 env["GLIBC_PREFIX"] = "${prefix.absolutePath}/glibc"
                 env["HOME"] = home.absolutePath
+                env["PWD"] = home.absolutePath
                 env["TMPDIR"] = tmpDir.absolutePath
-                env["XDG_RUNTIME_DIR"] = File(tmpDir, "runtime").absolutePath
+                env["XDG_RUNTIME_DIR"] = File(tmpDir, "runtime").apply { mkdirs() }.absolutePath
+                env["SSL_CERT_FILE"] = "${prefix.absolutePath}/etc/tls/cert.pem"
+                env["CURL_CA_BUNDLE"] = "${prefix.absolutePath}/etc/tls/cert.pem"
                 env["DISPLAY"] = ":0"
                 env["PULSE_SERVER"] = "unix:${tmpDir.absolutePath}/pulse.sock"
                 env["PATH"] = "${prefix.absolutePath}/bin:${prefix.absolutePath}/glibc/bin:/system/bin"
@@ -301,7 +320,10 @@ class TerminalForegroundService : Service() {
                 val proc = pb.start()
                 x11ClientProcess = proc
                 proc.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { android.util.Log.i(TAG, "[X11Client] $it") }
+                    lines.forEach {
+                        android.util.Log.i(TAG, "[X11Client] $it")
+                        runCatching { clientLog.appendText("$it\n") }
+                    }
                 }
             }.onFailure { err ->
                 android.util.Log.w(TAG, "Failed spawning X11 client '$trimmed': ${err.message}")
@@ -325,13 +347,35 @@ class TerminalForegroundService : Service() {
     }
 
     fun startX11(cmd: String = "openbox", gpuTier: String = "auto", dpi: Int = 240): JSONObject {
+        val tmpDir = File(PackManagerBridge.prefixDir(this), "tmp").apply { mkdirs() }
+        val logHint = File(tmpDir, "xlorie.log").absolutePath
+        val x0Sock = File(tmpDir, ".X11-unix/X0")
         val req = JSONObject().apply {
             put("cmd", cmd)
             put("gpu", gpuTier)
             put("dpi", dpi)
         }
-        return if (x11Bound && x11Service != null) {
-            val tmpDir = File(PackManagerBridge.prefixDir(this), "tmp")
+        val onMainThread = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+
+        if (x11Bound && x11Service != null) {
+            if (onMainThread) {
+                Thread({
+                    val ok = runCatching {
+                        x11Service?.startServer(tmpDir.absolutePath, 0, 1280, 720, dpi, gpuTier) ?: false
+                    }.getOrDefault(false)
+                    if (ok) {
+                        onX11StateChanged?.invoke(true, "X11 :0")
+                        launchLorieX11Activity()
+                        spawnX11ClientAsync(cmd)
+                        updateNotification()
+                    }
+                }, "YonuxX11Start").apply { isDaemon = true; start() }
+                return JSONObject().apply {
+                    put("ok", true)
+                    put("message", "Starting Yonux X11 :0 ($gpuTier, cmd=$cmd)")
+                    put("exit_code", 0)
+                }
+            }
             val ok = runCatching {
                 x11Service!!.startServer(tmpDir.absolutePath, 0, 1280, 720, dpi, gpuTier)
             }.getOrDefault(false)
@@ -339,22 +383,55 @@ class TerminalForegroundService : Service() {
                 onX11StateChanged?.invoke(true, "X11 :0")
                 launchLorieX11Activity()
                 spawnX11ClientAsync(cmd)
+                updateNotification()
             }
-            JSONObject().apply {
+            return JSONObject().apply {
                 put("ok", ok)
-                put("message", if (ok) "Yonux X11 :0 active ($gpuTier, cmd=$cmd)" else "Failed starting X11 :0")
+                put(
+                    "message",
+                    if (ok) "Yonux X11 :0 active ($gpuTier, socket=${x0Sock.absolutePath}, cmd=$cmd)"
+                    else "Failed starting X11 :0 (see $logHint)"
+                )
                 put("exit_code", if (ok) 0 else 1)
             }
-        } else {
-            pendingX11Start = req
-            val intent = Intent(this, X11EngineService::class.java)
-            val flags = Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT or Context.BIND_ABOVE_CLIENT
-            x11Bound = bindService(intent, x11Connection, flags)
-            JSONObject().apply {
-                put("ok", x11Bound)
-                put("message", if (x11Bound) "Launching isolated :x11 process (DISPLAY=:0, gpu=$gpuTier, cmd=$cmd)" else "bindService(:x11) failed")
-                put("exit_code", if (x11Bound) 0 else 1)
+        }
+
+        val latch = java.util.concurrent.CountDownLatch(1)
+        pendingX11Ok = false
+        pendingX11Start = req
+        pendingX11Latch = latch
+        val intent = Intent(this, X11EngineService::class.java)
+        val flags = Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT or Context.BIND_ABOVE_CLIENT
+        x11Bound = bindService(intent, x11Connection, flags)
+        if (!x11Bound) {
+            pendingX11Start = null
+            pendingX11Latch = null
+            return JSONObject().apply {
+                put("ok", false)
+                put("message", "bindService(:x11) failed")
+                put("exit_code", 1)
             }
+        }
+
+        if (onMainThread) {
+            return JSONObject().apply {
+                put("ok", true)
+                put("message", "Launching isolated :x11 process (DISPLAY=:0, gpu=$gpuTier, cmd=$cmd)")
+                put("exit_code", 0)
+            }
+        }
+
+        val completed = runCatching { latch.await(6000L, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        pendingX11Latch = null
+        val ok = completed && pendingX11Ok && x0Sock.exists()
+        return JSONObject().apply {
+            put("ok", ok)
+            put(
+                "message",
+                if (ok) "Yonux X11 :0 active ($gpuTier, socket=${x0Sock.absolutePath}, cmd=$cmd)"
+                else "Failed starting X11 :0 (completed=$completed, socket=${x0Sock.exists()}; inspect $logHint)"
+            )
+            put("exit_code", if (ok) 0 else 1)
         }
     }
 
