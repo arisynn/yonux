@@ -35,7 +35,19 @@ fi
 for repo in main x11 gpkg; do
   IDX="${CACHE_DIR}/${repo}.json"
   if [[ ! -f "${IDX}" ]]; then
-    curl -fsSL --retry 3 -o "${IDX}" "https://sync.termux-pacman.dev/${repo}/aarch64/${repo}.json"
+    ok=0
+    for mirror in https://ftp.agdsn.de/termux-pacman https://mirror.clarkson.edu/termux-pacman https://sync.termux-pacman.dev; do
+      if curl -fsSL --connect-timeout 5 --max-time 8 -o "${IDX}.part" "${mirror}/${repo}/aarch64/${repo}.json"; then
+        mv "${IDX}.part" "${IDX}"
+        ok=1
+        break
+      fi
+      rm -f "${IDX}.part"
+    done
+    if (( ok == 0 )); then
+      echo "ERROR: failed downloading ${repo}.json from all mirrors" >&2
+      exit 1
+    fi
   fi
 done
 
@@ -85,7 +97,7 @@ with zipfile.ZipFile(zip_path, "r") as zf:
         print(f"Materialized {count} symlinks from SYMLINKS.txt")
 PYEOF
 
-# Install patchelf from termux-pacman main repo
+# Install patchelf from termux-pacman main repo (mirror fallback)
 python3 - "${CACHE_DIR}" "${BOOT_STAGE}" "${HOST_TERMCTL}" <<'PYEOF'
 import hashlib, json, os, subprocess, sys, urllib.request
 cache, dest, termctl = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -94,9 +106,20 @@ entry = idx["patchelf"]
 fn = entry["FILENAME"]
 pkg_path = os.path.join(cache, fn)
 if not os.path.exists(pkg_path):
-    url = f"https://sync.termux-pacman.dev/main/aarch64/{fn}"
-    print(f"Downloading main/patchelf -> {fn}")
-    urllib.request.urlretrieve(url, pkg_path)
+    last_err = None
+    for m in ("https://ftp.agdsn.de/termux-pacman", "https://mirror.clarkson.edu/termux-pacman", "https://sync.termux-pacman.dev"):
+        try:
+            url = f"{m}/main/aarch64/{fn}"
+            print(f"Downloading main/patchelf -> {fn} ({m})")
+            with urllib.request.urlopen(url, timeout=15) as r, open(pkg_path + ".part", "wb") as w:
+                w.write(r.read())
+            os.replace(pkg_path + ".part", pkg_path)
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+    if last_err is not None:
+        raise last_err
 actual = hashlib.sha256(open(pkg_path, "rb").read()).hexdigest()
 assert actual.lower() == entry["SHA256SUM"].lower(), f"SHA256 mismatch for {fn}"
 subprocess.check_call([termctl, "extract-pkg", pkg_path, dest])
@@ -106,27 +129,41 @@ echo "=== Relocating bootstrap tree (/data/data/com.termux -> /data/data/io.yonu
 "${HOST_TERMCTL}" relocate "${BOOT_STAGE}"
 
 # Inject Yonux binaries, shims, and branded configuration
-mkdir -p "${BOOT_STAGE}/bin" "${BOOT_STAGE}/lib" "${BOOT_STAGE}/etc/pacman.d" \
-         "${BOOT_STAGE}/glibc/etc" "${BOOT_STAGE}/tmp/.X11-unix" "${BOOT_STAGE}/tmp/runtime" \
-         "${BOOT_STAGE}/var/cache/yonux-pkg"
+mkdir -p "${BOOT_STAGE}/bin" "${BOOT_STAGE}/lib" "${BOOT_STAGE}/etc/pacman.d/gnupg" \
+         "${BOOT_STAGE}/glibc/bin" "${BOOT_STAGE}/glibc/lib" "${BOOT_STAGE}/glibc/etc" \
+         "${BOOT_STAGE}/tmp/.X11-unix" "${BOOT_STAGE}/tmp/runtime" \
+         "${BOOT_STAGE}/var/cache/yonux-pkg" "${BOOT_STAGE}/var/lib/yonux-pkg"
+chmod 0700 "${BOOT_STAGE}/etc/pacman.d/gnupg"
 
 cp -f "${ARM64_TERMCTL}" "${BOOT_STAGE}/bin/termctl"
 chmod 0755 "${BOOT_STAGE}/bin/termctl"
-for alias_name in yonuxctl yonux-pkg x11-start x11-stop pack-ctl gpu-driver perf-run grun run-x64 fake-root as-shell fix-phantom-killer; do
+for alias_name in yonuxctl yonux-pkg x11-start x11-stop pack-ctl gpu-driver perf-run grun run-x64 fake-root sudo yonuxos as-shell fix-phantom-killer; do
   ln -sf termctl "${BOOT_STAGE}/bin/${alias_name}"
 done
+ln -sf ../../bin/termctl "${BOOT_STAGE}/glibc/bin/sudo"
+ln -sf ../../bin/termctl "${BOOT_STAGE}/glibc/bin/yonuxos"
 
 cp -f "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build/libtermux_exec.so" "${BOOT_STAGE}/lib/libtermux_exec.so"
 cp -f "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build/libandroid-shmem.so" "${BOOT_STAGE}/lib/libandroid-shmem.so"
-chmod 0755 "${BOOT_STAGE}/lib/libtermux_exec.so" "${BOOT_STAGE}/lib/libandroid-shmem.so"
+cp -f "${ROOT_DIR}/runtime-builder/glibc-compat-preload/build/libglibc_compat.so" "${BOOT_STAGE}/glibc/lib/libglibc_compat.so"
+cp -f "${ROOT_DIR}/runtime-builder/fake-root-shim/build/libfakeroot_state.so" "${BOOT_STAGE}/glibc/lib/libfakeroot_state.so"
+chmod 0755 \
+  "${BOOT_STAGE}/lib/libtermux_exec.so" \
+  "${BOOT_STAGE}/lib/libandroid-shmem.so" \
+  "${BOOT_STAGE}/glibc/lib/libglibc_compat.so" \
+  "${BOOT_STAGE}/glibc/lib/libfakeroot_state.so"
 
 cp -f "${ROOT_DIR}/runtime-builder/bionic-bootstrap/pacman.conf" "${BOOT_STAGE}/etc/pacman.conf"
 cp -f "${PUBKEY_FILE}" "${BOOT_STAGE}/etc/pack_pubkey.hex"
 
 cat > "${BOOT_STAGE}/etc/pacman.d/mirrorlist" <<'EOF'
+Server = https://ftp.agdsn.de/termux-pacman/$repo/$arch
+Server = https://mirror.clarkson.edu/termux-pacman/$repo/$arch
 Server = https://sync.termux-pacman.dev/$repo/$arch
 EOF
 cat > "${BOOT_STAGE}/etc/pacman.d/mirrorlist-glibc" <<'EOF'
+Server = https://ftp.agdsn.de/termux-pacman/gpkg/$arch
+Server = https://mirror.clarkson.edu/termux-pacman/gpkg/$arch
 Server = https://sync.termux-pacman.dev/gpkg/$arch
 EOF
 cat > "${BOOT_STAGE}/etc/pacman.d/mirrorlist-yonux" <<'EOF'
@@ -199,10 +236,19 @@ export GLIBC_PREFIX="${PREFIX}/glibc"
 export HOME="/data/data/io.yonuxos/files/home"
 export TMPDIR="${PREFIX}/tmp"
 export XDG_RUNTIME_DIR="${TMPDIR}/runtime"
-export PATH="${PREFIX}/bin:${GLIBC_PREFIX}/bin:/system/bin"
 export TERM="xterm-256color"
 export COLORTERM="truecolor"
 export LANG="en_US.UTF-8"
+
+if [ "${YONUXOS_MODE:-0}" = "1" ]; then
+  export PATH="${GLIBC_PREFIX}/bin:${HOME}/.local/bin:${PREFIX}/bin"
+else
+  export PATH="${PREFIX}/bin:${GLIBC_PREFIX}/bin:/system/bin"
+fi
+
+if [ ! -d "${PREFIX}/etc/pacman.d/gnupg" ]; then
+  mkdir -p "${PREFIX}/etc/pacman.d/gnupg" && chmod 700 "${PREFIX}/etc/pacman.d/gnupg" 2>/dev/null || true
+fi
 
 if [ -t 1 ] && [ "${YONUX_FAILSAFE:-0}" != "1" ]; then
   printf '\033[38;2;0;229;163m'
@@ -212,14 +258,50 @@ if [ -t 1 ] && [ "${YONUX_FAILSAFE:-0}" != "1" ]; then
   printf '   | | (_) | | | | |_| |>  <  \n'
   printf '   |_|\\___/|_| |_|\\__,_/_/\\_\\ \n'
   printf '\033[0m'
-  printf ' Yonux — Native TUI-First Linux + X11 On-Demand (No PRoot / No Root)\n'
-  printf ' Packages: pkg install | pacman | yonux-pkg   Control: yonuxctl | x11-start | x11-stop\n\n'
+  printf ' Yonux v0.2.1 — Native TUI-First Linux + X11 On-Demand (No PRoot / No Root)\n'
+  printf ' Linux PC Mode: yonuxos [--root] | sudo | grun | yonux-pkg | pack-ctl | x11-start\n\n'
 fi
 EOF
 
 cat > "${BOOT_STAGE}/glibc/etc/ld.so.preload" <<'EOF'
 /data/data/io.yonuxos/files/usr/glibc/lib/libglibc_compat.so
 /data/data/io.yonuxos/files/usr/glibc/lib/libandroid-shmem.so
+EOF
+
+cat > "${BOOT_STAGE}/glibc/etc/os-release" <<'EOF'
+NAME="YonuxOS"
+ID=yonuxos
+PRETTY_NAME="YonuxOS GNU/Linux (aarch64)"
+VERSION_ID="0.2.1"
+EOF
+
+cat > "${BOOT_STAGE}/glibc/etc/passwd" <<'EOF'
+root:x:0:0:root:/data/data/io.yonuxos/files/home:/data/data/io.yonuxos/files/usr/glibc/bin/bash
+yonux:x:1000:1000:Yonux User:/data/data/io.yonuxos/files/home:/data/data/io.yonuxos/files/usr/glibc/bin/bash
+EOF
+
+cat > "${BOOT_STAGE}/glibc/etc/group" <<'EOF'
+root:x:0:
+yonux:x:1000:
+EOF
+
+cat > "${BOOT_STAGE}/glibc/etc/profile" <<'EOF'
+# YonuxOS Glibc-first login profile
+export PREFIX="/data/data/io.yonuxos/files/usr"
+export GLIBC_PREFIX="${PREFIX}/glibc"
+export HOME="/data/data/io.yonuxos/files/home"
+export TMPDIR="${PREFIX}/tmp"
+export XDG_RUNTIME_DIR="${TMPDIR}/runtime"
+export SSL_CERT_FILE="${PREFIX}/etc/tls/cert.pem"
+export TERM="${TERM:-xterm-256color}"
+export COLORTERM="truecolor"
+export LANG="en_US.UTF-8"
+
+if [ "${YONUXOS_MODE:-0}" = "1" ]; then
+  export PATH="${GLIBC_PREFIX}/bin:${HOME}/.local/bin:${PREFIX}/bin"
+else
+  export PATH="${GLIBC_PREFIX}/bin:${PREFIX}/bin:/system/bin"
+fi
 EOF
 
 echo "=== Asserting ZERO stale /data/data/com.termux references in bootstrap ==="
@@ -317,9 +399,20 @@ for n in order:
     fn = e["FILENAME"]
     pkg_path = os.path.join(cache, fn)
     if not os.path.exists(pkg_path):
-        url = f"https://sync.termux-pacman.dev/gpkg/aarch64/{fn}"
-        print(f"  Downloading gpkg/{n} ({e['CSIZE']} bytes)...")
-        urllib.request.urlretrieve(url, pkg_path)
+        last_err = None
+        for m in ("https://ftp.agdsn.de/termux-pacman", "https://mirror.clarkson.edu/termux-pacman", "https://sync.termux-pacman.dev"):
+            try:
+                url = f"{m}/gpkg/aarch64/{fn}"
+                print(f"  Downloading gpkg/{n} ({e['CSIZE']} bytes) from {m}...")
+                with urllib.request.urlopen(url, timeout=25) as r, open(pkg_path + ".part", "wb") as w:
+                    w.write(r.read())
+                os.replace(pkg_path + ".part", pkg_path)
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
     actual = hashlib.sha256(open(pkg_path, "rb").read()).hexdigest()
     assert actual.lower() == e["SHA256SUM"].lower(), f"SHA256 mismatch for {fn}: {actual}"
     subprocess.check_call([termctl, "extract-pkg", pkg_path, dest])
@@ -327,13 +420,53 @@ PYEOF
 
   # Inject pack-specific shims/configs
   if [[ "${pack_name}" == "pack-glibc-arm64" ]]; then
-    mkdir -p "${stage}/glibc/lib" "${stage}/glibc/etc"
+    # Preserve Yonux native Rust `bin/grun -> termctl` instead of upstream shell wrapper
+    rm -f "${stage}/bin/grun"
+    rmdir "${stage}/bin" 2>/dev/null || true
+    mkdir -p "${stage}/glibc/bin" "${stage}/glibc/lib" "${stage}/glibc/etc"
+    if [[ -e "${stage}/glibc/bin/bash" && ! -e "${stage}/glibc/bin/sh" ]]; then
+      ln -sf bash "${stage}/glibc/bin/sh"
+    fi
+    ln -sf ../../bin/termctl "${stage}/glibc/bin/sudo"
+    ln -sf ../../bin/termctl "${stage}/glibc/bin/yonuxos"
     cp -f "${ROOT_DIR}/runtime-builder/glibc-compat-preload/build/libglibc_compat.so" "${stage}/glibc/lib/"
     cp -f "${ROOT_DIR}/runtime-builder/android-shmem/build/libandroid-shmem.so" "${stage}/glibc/lib/"
     cp -f "${ROOT_DIR}/runtime-builder/fake-root-shim/build/libfakeroot_state.so" "${stage}/glibc/lib/"
     cat > "${stage}/glibc/etc/ld.so.preload" <<'EOF'
 /data/data/io.yonuxos/files/usr/glibc/lib/libglibc_compat.so
 /data/data/io.yonuxos/files/usr/glibc/lib/libandroid-shmem.so
+EOF
+    cat > "${stage}/glibc/etc/os-release" <<'EOF'
+NAME="YonuxOS"
+ID=yonuxos
+PRETTY_NAME="YonuxOS GNU/Linux (aarch64)"
+VERSION_ID="0.2.1"
+EOF
+    cat > "${stage}/glibc/etc/passwd" <<'EOF'
+root:x:0:0:root:/data/data/io.yonuxos/files/home:/data/data/io.yonuxos/files/usr/glibc/bin/bash
+yonux:x:1000:1000:Yonux User:/data/data/io.yonuxos/files/home:/data/data/io.yonuxos/files/usr/glibc/bin/bash
+EOF
+    cat > "${stage}/glibc/etc/group" <<'EOF'
+root:x:0:
+yonux:x:1000:
+EOF
+    cat > "${stage}/glibc/etc/profile" <<'EOF'
+# YonuxOS Glibc-first login profile
+export PREFIX="/data/data/io.yonuxos/files/usr"
+export GLIBC_PREFIX="${PREFIX}/glibc"
+export HOME="/data/data/io.yonuxos/files/home"
+export TMPDIR="${PREFIX}/tmp"
+export XDG_RUNTIME_DIR="${TMPDIR}/runtime"
+export SSL_CERT_FILE="${PREFIX}/etc/tls/cert.pem"
+export TERM="${TERM:-xterm-256color}"
+export COLORTERM="truecolor"
+export LANG="en_US.UTF-8"
+
+if [ "${YONUXOS_MODE:-0}" = "1" ]; then
+  export PATH="${GLIBC_PREFIX}/bin:${HOME}/.local/bin:${PREFIX}/bin"
+else
+  export PATH="${GLIBC_PREFIX}/bin:${PREFIX}/bin:/system/bin"
+fi
 EOF
     cat > "${stage}/glibc/etc/nsswitch.conf" <<'EOF'
 passwd: files
@@ -370,12 +503,12 @@ for dp, dn, fns in os.walk(root):
                 os.unlink(p)
                 os.symlink(rel_t, p)
 PYEOF
-  tar -C "${stage}" -cf - . | zstd -19 -T0 -f -o "${out_file}"
+  tar -C "${stage}" -cf - . | zstd -12 -T0 -f -o "${out_file}"
   "${HOST_TERMCTL}" pack-ctl sign "${out_file}" "${pack_name}" "${pack_ver}" "${SECRET_FILE}" "${sig_file}"
   "${HOST_TERMCTL}" pack-ctl verify "${out_file}" "${sig_file}" "${PUBKEY_FILE}" --check-16kb
 }
 
-build_gpkg_pack "pack-glibc-arm64" "2.44-yonux1" \
+build_gpkg_pack "pack-glibc-arm64" "2.44-yonux2" \
   glibc linux-api-headers-glibc gcc-libs-glibc glibc-runner bash-glibc coreutils-glibc
 
 build_gpkg_pack "pack-gpu-turnip-zink-arm64" "24.2.6-yonux1" \
@@ -407,7 +540,7 @@ for so in "${TURNIP_STAGE}"/*.so; do
 done
 TURNIP_OUT="${PACKS_OUT}/driver-turnip-adrenotools-bionic.tar.zst"
 TURNIP_SIG="${PACKS_OUT}/driver-turnip-adrenotools-bionic.sig"
-tar -C "${TURNIP_STAGE}" -cf - . | zstd -19 -T0 -f -o "${TURNIP_OUT}"
+tar -C "${TURNIP_STAGE}" -cf - . | zstd -12 -T0 -f -o "${TURNIP_OUT}"
 "${HOST_TERMCTL}" pack-ctl sign "${TURNIP_OUT}" "driver-turnip-adrenotools-bionic" "27.0.0-20261225-r2" "${SECRET_FILE}" "${TURNIP_SIG}"
 "${HOST_TERMCTL}" pack-ctl verify "${TURNIP_OUT}" "${TURNIP_SIG}" "${PUBKEY_FILE}" --check-16kb
 
@@ -431,7 +564,7 @@ def get_deps(entry):
     return [strip_ver(x) for x in d if x.strip()]
 
 # Skip core packages already present in bootstrap-tui-bionic
-skip = {"bash", "coreutils", "libandroid-support", "libiconv", "ncurses", "openssl", "zlib", "libbz2", "liblzma", "zstd", "libcurl", "libc++"}
+skip = {"bash", "coreutils", "libandroid-support", "libandroid-glob", "libiconv", "ncurses", "openssl", "zlib", "libbz2", "liblzma", "zstd", "libcurl", "libc++"}
 roots = ["pulseaudio", "virglrenderer-android"]
 order, seen = [], set()
 stack = list(reversed(roots))
@@ -451,9 +584,20 @@ for n in order:
     fn = e["FILENAME"]
     pkg_path = os.path.join(cache, fn)
     if not os.path.exists(pkg_path):
-        url = f"https://sync.termux-pacman.dev/main/aarch64/{fn}"
-        print(f"  Downloading main/{n} ({e['CSIZE']} bytes)...")
-        urllib.request.urlretrieve(url, pkg_path)
+        last_err = None
+        for m in ("https://ftp.agdsn.de/termux-pacman", "https://mirror.clarkson.edu/termux-pacman", "https://sync.termux-pacman.dev"):
+            try:
+                url = f"{m}/main/aarch64/{fn}"
+                print(f"  Downloading main/{n} ({e['CSIZE']} bytes) from {m}...")
+                with urllib.request.urlopen(url, timeout=25) as r, open(pkg_path + ".part", "wb") as w:
+                    w.write(r.read())
+                os.replace(pkg_path + ".part", pkg_path)
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
     actual = hashlib.sha256(open(pkg_path, "rb").read()).hexdigest()
     assert actual.lower() == e["SHA256SUM"].lower(), f"SHA256 mismatch for {fn}"
     subprocess.check_call([termctl, "extract-pkg", pkg_path, dest])
@@ -482,7 +626,7 @@ for dp, dn, fns in os.walk(root):
 PYEOF
 AV_OUT="${PACKS_OUT}/pack-x11-audio-virgl-bionic.tar.zst"
 AV_SIG="${PACKS_OUT}/pack-x11-audio-virgl-bionic.sig"
-tar -C "${AUDIO_VIRGL_STAGE}" -cf - . | zstd -19 -T0 -f -o "${AV_OUT}"
+tar -C "${AUDIO_VIRGL_STAGE}" -cf - . | zstd -12 -T0 -f -o "${AV_OUT}"
 "${HOST_TERMCTL}" pack-ctl sign "${AV_OUT}" "pack-x11-audio-virgl-bionic" "17.0-virgl1.3-yonux1" "${SECRET_FILE}" "${AV_SIG}"
 "${HOST_TERMCTL}" pack-ctl verify "${AV_OUT}" "${AV_SIG}" "${PUBKEY_FILE}" --check-16kb
 

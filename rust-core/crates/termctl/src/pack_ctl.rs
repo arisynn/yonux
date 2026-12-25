@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const DEFAULT_PACK_BASE_URL: &str =
-    "https://github.com/arisynn/yonux-packages/releases/download/repo-aarch64";
+    "https://github.com/arisynn/yonux/releases/latest/download";
 
 #[derive(Debug, Clone, Deserialize)]
 struct PackIndex {
@@ -49,7 +49,17 @@ fn download_file(url: &str, dest: &Path, token: Option<&str>) -> Result<(), Stri
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--retry", "3"]);
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "8",
+        "--speed-time",
+        "15",
+        "--speed-limit",
+        "1024",
+        "--retry",
+        "2",
+    ]);
     if let Some(tok) = token {
         if !tok.is_empty() {
             cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
@@ -70,7 +80,7 @@ fn download_file(url: &str, dest: &Path, token: Option<&str>) -> Result<(), Stri
 fn run_pack_fetch(args: &[String]) -> i32 {
     if args.is_empty() {
         eprintln!(
-            "Usage: pack-ctl fetch <glibc|gpu|box64|turnip|all> [--base-url=URL] [--token=TOKEN]"
+            "Usage: pack-ctl fetch <glibc|gpu|box64|turnip|audio|all> [--base-url=URL] [--token=TOKEN]"
         );
         return 2;
     }
@@ -87,7 +97,9 @@ fn run_pack_fetch(args: &[String]) -> i32 {
         } else {
             let resolved = resolve_pack_alias(a);
             if resolved.is_empty() {
-                eprintln!("Unknown pack target '{a}'. Expected: glibc | gpu | box64 | turnip | all");
+                eprintln!(
+                    "Unknown pack target '{a}'. Expected: glibc | gpu | box64 | turnip | audio | all"
+                );
                 return 2;
             }
             for r in resolved {
@@ -98,7 +110,7 @@ fn run_pack_fetch(args: &[String]) -> i32 {
         }
     }
     if targets.is_empty() {
-        eprintln!("No pack specified. Expected: glibc | gpu | box64 | turnip | all");
+        eprintln!("No pack specified. Expected: glibc | gpu | box64 | turnip | audio | all");
         return 2;
     }
 
@@ -426,6 +438,10 @@ mod tests {
         assert_eq!(
             resolve_pack_alias("virgl"),
             vec!["pack-x11-audio-virgl-bionic"]
+        );
+        assert_eq!(
+            DEFAULT_PACK_BASE_URL,
+            "https://github.com/arisynn/yonux/releases/latest/download"
         );
         assert_eq!(resolve_pack_alias("all").len(), 5);
         assert!(resolve_pack_alias("unknown").is_empty());

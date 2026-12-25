@@ -9,7 +9,7 @@ HOST_TERMCTL="${ROOT_DIR}/rust-core/target/release/termctl"
 QEMU_ROOT="$(mktemp -d /tmp/yonux_qemu_root.XXXXXX)"
 trap 'rm -rf "${QEMU_ROOT}"' EXIT
 
-mkdir -p "${QEMU_ROOT}/usr/glibc" "${QEMU_ROOT}/usr/tmp"
+mkdir -p "${QEMU_ROOT}/usr/glibc" "${QEMU_ROOT}/usr/tmp" "${QEMU_ROOT}/home"
 
 echo "=== Extracting signed pack-glibc-arm64 & pack-box64-arm64 ==="
 "${HOST_TERMCTL}" pack-ctl install \
@@ -42,7 +42,15 @@ UNAME_OUT=$(qemu-aarch64 "${LD_LINUX}" --library-path "${LIB_PATH}" \
 echo "uname -m -> ${UNAME_OUT}"
 [[ "${UNAME_OUT}" == "aarch64" ]]
 
-echo "=== QEMU Test 3: ARM64 stateful libfakeroot_state.so under qemu-aarch64 ==="
+echo "=== QEMU Test 3: ARM64 stateful libfakeroot_state.so + coreutils-glibc id -> uid=0(root) ==="
+ID_OUT=$(PREFIX="${QEMU_ROOT}/usr" GLIBC_PREFIX="${GLIBC_DIR}" \
+  YONUX_FAKE_ROOT=1 FAKEROOT_STATE_FILE="${QEMU_ROOT}/usr/tmp/fr.state" \
+  qemu-aarch64 "${LD_LINUX}" --library-path "${LIB_PATH}" \
+  --preload "${LIB_PATH}/libfakeroot_state.so:${LIB_PATH}/libglibc_compat.so" \
+  "${GLIBC_DIR}/bin/id")
+echo "glibc/bin/id -> ${ID_OUT}"
+[[ "${ID_OUT}" == *"uid=0(root)"* && "${ID_OUT}" == *"gid=0(root)"* ]]
+
 cat > "${QEMU_ROOT}/test_fr.c" <<'EOF'
 #include <stdio.h>
 #include <sys/stat.h>
@@ -72,4 +80,35 @@ BOX64_OUT=$(qemu-aarch64 "${LD_LINUX}" --library-path "${LIB_PATH}" \
 echo "${BOX64_OUT}"
 [[ "${BOX64_OUT}" == *"Box64"* ]]
 
-echo "=== ALL REAL ARM64 QEMU TESTS PASSED ==="
+echo "=== QEMU Test 5: Non-ELF Glibc script (glibc/bin/ldd --version) ==="
+LDD_OUT=$(PREFIX="${QEMU_ROOT}/usr" GLIBC_PREFIX="${GLIBC_DIR}" \
+  PATH="${GLIBC_DIR}/bin:${QEMU_ROOT}/usr/bin:/usr/bin:/bin" \
+  qemu-aarch64 "${LD_LINUX}" --library-path "${LIB_PATH}" \
+  --preload "${LIB_PATH}/libglibc_compat.so" \
+  "${GLIBC_DIR}/bin/bash" "${GLIBC_DIR}/bin/ldd" --version)
+echo "${LDD_OUT}" | head -n 2
+[[ "${LDD_OUT}" == *"ldd ("* ]]
+
+echo "=== QEMU Test 6: YONUXOS_MODE=1 + YONUX_FAKE_ROOT=1 (os-release, uname -a, /proc/self/attr/current, id) ==="
+YONUXOS_OUT=$(PREFIX="${QEMU_ROOT}/usr" GLIBC_PREFIX="${GLIBC_DIR}" \
+  YONUXOS_MODE=1 YONUX_FAKE_ROOT=1 FAKEROOT_STATE_FILE="${QEMU_ROOT}/usr/tmp/fr.state" \
+  qemu-aarch64 "${LD_LINUX}" --library-path "${LIB_PATH}" \
+  --preload "${LIB_PATH}/libfakeroot_state.so:${LIB_PATH}/libglibc_compat.so" \
+  "${GLIBC_DIR}/bin/bash" -c "
+    ${LD_LINUX} --library-path ${LIB_PATH} --preload ${LIB_PATH}/libglibc_compat.so ${GLIBC_DIR}/bin/cat /etc/os-release
+    echo '---UNAME---'
+    ${LD_LINUX} --library-path ${LIB_PATH} --preload ${LIB_PATH}/libglibc_compat.so ${GLIBC_DIR}/bin/uname -a
+    echo '---ID---'
+    ${LD_LINUX} --library-path ${LIB_PATH} --preload ${LIB_PATH}/libfakeroot_state.so:${LIB_PATH}/libglibc_compat.so ${GLIBC_DIR}/bin/id
+  ")
+echo "${YONUXOS_OUT}"
+[[ "${YONUXOS_OUT}" == *'NAME="YonuxOS"'* ]]
+[[ "${YONUXOS_OUT}" == *'-yonuxos'* ]]
+[[ "${YONUXOS_OUT}" == *'uid=0(root)'* ]]
+UNAME_LINE=$(echo "${YONUXOS_OUT}" | awk '/---UNAME---/{getline; print}')
+if echo "${UNAME_LINE}" | grep -qi "android"; then
+  echo "FAIL: uname -a still contains android: ${UNAME_LINE}" >&2
+  exit 1
+fi
+
+echo "=== ALL 6 REAL ARM64 QEMU TESTS PASSED ==="

@@ -15,6 +15,43 @@ pub const NEW_PREFIX: &[u8] = b"/data/data/io.yonuxos";
 pub const OLD_PREFIX_STR: &str = "/data/data/com.termux";
 pub const NEW_PREFIX_STR: &str = "/data/data/io.yonuxos";
 pub const PACMAN_USR_STRIP: &str = "data/data/com.termux/files/usr/";
+pub const PACMAN_YONUX_USR_STRIP: &str = "data/data/io.yonuxos/files/usr/";
+
+/// Yonux-managed runtime files that upstream `com.termux` packages (like `termux-tools` or
+/// `resolv-conf`) must not clobber once installed on a live device prefix.
+fn is_yonux_protected_rel(rel: &str) -> bool {
+    matches!(
+        rel,
+        "bin/termctl"
+            | "bin/yonuxctl"
+            | "bin/yonux-pkg"
+            | "bin/pkg"
+            | "bin/x11-start"
+            | "bin/x11-stop"
+            | "bin/pack-ctl"
+            | "bin/gpu-driver"
+            | "bin/perf-run"
+            | "bin/grun"
+            | "bin/run-x64"
+            | "bin/fake-root"
+            | "bin/sudo"
+            | "bin/yonuxos"
+            | "bin/as-shell"
+            | "bin/fix-phantom-killer"
+            | "lib/libtermux_exec.so"
+            | "etc/profile"
+            | "etc/pacman.conf"
+            | "etc/pack_pubkey.hex"
+            | "etc/resolv.conf"
+            | "etc/pacman.d/mirrorlist"
+            | "etc/pacman.d/mirrorlist-glibc"
+            | "etc/pacman.d/mirrorlist-yonux"
+            | "glibc/etc/os-release"
+            | "glibc/etc/ld.so.preload"
+            | "glibc/bin/sudo"
+            | "glibc/bin/yonuxos"
+    )
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RelocateReport {
@@ -138,8 +175,9 @@ pub fn count_stale_termux_refs(root: &Path) -> Result<usize, ArchiveError> {
 }
 
 /// Extracts an upstream `termux-pacman` `.pkg.tar.xz` or `.pkg.tar.zst` archive directly into
-/// `prefix_dir`, stripping `data/data/com.termux/files/usr/`, skipping pacman metadata files,
-/// relocating every file & symlink to `/data/data/io.yonuxos`, and auditing ARM64 16KB ELFs.
+/// `prefix_dir`, stripping `data/data/com.termux/files/usr/` (or `data/data/io.yonuxos/files/usr/`),
+/// skipping pacman metadata files, relocating every file & symlink to `/data/data/io.yonuxos`,
+/// and auditing ARM64 16KB ELFs.
 pub fn extract_pacman_pkg_relocated(
     pkg_path: &Path,
     prefix_dir: &Path,
@@ -183,9 +221,19 @@ pub fn extract_pacman_pkg_relocated(
             continue;
         }
 
-        let rel_str = match trimmed.strip_prefix(PACMAN_USR_STRIP) {
-            Some(r) if !r.is_empty() => r,
-            _ => continue,
+        let (from_upstream_termux, rel_str) = if let Some(r) = trimmed.strip_prefix(PACMAN_USR_STRIP)
+        {
+            if r.is_empty() {
+                continue;
+            }
+            (true, r)
+        } else if let Some(r) = trimmed.strip_prefix(PACMAN_YONUX_USR_STRIP) {
+            if r.is_empty() {
+                continue;
+            }
+            (false, r)
+        } else {
+            continue;
         };
         let clean_rel = archive::sanitize_relative_path(Path::new(rel_str))?;
         if clean_rel.as_os_str().is_empty() {
@@ -194,6 +242,14 @@ pub fn extract_pacman_pkg_relocated(
 
         let out_path = prefix_dir.join(&clean_rel);
         let entry_type = entry.header().entry_type();
+
+        // Preserve Yonux-owned bootstrap files if already present on disk when extracting upstream packages.
+        if from_upstream_termux
+            && is_yonux_protected_rel(&clean_rel.to_string_lossy())
+            && out_path.symlink_metadata().is_ok()
+        {
+            continue;
+        }
 
         match entry_type {
             EntryType::Directory => {

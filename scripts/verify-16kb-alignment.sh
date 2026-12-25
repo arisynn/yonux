@@ -86,13 +86,13 @@ echo "=== 5. Auditing Play Protect Enhanced Fraud Protection manifest hygiene ==
 AAPT2="${ANDROID_HOME:-/opt/android-sdk}/build-tools/35.0.0/aapt2"
 if [[ -x "${AAPT2}" ]]; then
   FORBIDDEN_HITS=$("${AAPT2}" dump xmltree --file AndroidManifest.xml "${APK_PATH}" \
-    | grep -i -E 'BIND_ACCESSIBILITY_SERVICE|AccessibilityService|BIND_NOTIFICATION_LISTENER_SERVICE|READ_SMS|RECEIVE_SMS' || true)
+    | grep -i -E 'BIND_ACCESSIBILITY_SERVICE|AccessibilityService|BIND_NOTIFICATION_LISTENER_SERVICE|READ_SMS|RECEIVE_SMS|REQUEST_INSTALL_PACKAGES' || true)
   if [[ -n "${FORBIDDEN_HITS}" ]]; then
     echo "  FAIL: Forbidden sideload-blocking permission/service found in merged AndroidManifest.xml:" >&2
     echo "${FORBIDDEN_HITS}" >&2
     FAIL=1
   else
-    echo "  PASS: 0 forbidden permissions/services (no BIND_ACCESSIBILITY_SERVICE / SMS / NotificationListener)"
+    echo "  PASS: 0 forbidden permissions/services (no BIND_ACCESSIBILITY_SERVICE / REQUEST_INSTALL_PACKAGES / SMS / NotificationListener)"
   fi
 fi
 

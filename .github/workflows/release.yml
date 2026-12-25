@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.2.1)'
         required: true
-        default: 'v0.1.0'
+        default: 'v0.2.1'
 
 permissions:
   contents: write
@@ -90,7 +90,7 @@ jobs:
           ./scripts/test-native-shims.sh
           ./scripts/build-rust-android.sh
 
-      - name: Build real relocated bootstrap & 4 Ed25519-signed on-demand packs + QEMU tests
+      - name: Build real relocated bootstrap & 5 Ed25519-signed on-demand packs + QEMU tests
         run: |
           ./scripts/build-runtime-packs.sh
           ./scripts/test-arm64-qemu.sh
@@ -103,7 +103,7 @@ jobs:
           gradle testSideloadApi28DebugUnitTest testModernApi35DebugUnitTest \
             assembleSideloadApi28Release assembleModernApi35Release --no-daemon
 
-      - name: Audit 16KB ELF alignment, zipalign -P 16, and APK signatures
+      - name: Audit 16KB ELF alignment, zipalign -P 16, Play Protect hygiene, and APK signatures
         run: |
           ./scripts/verify-16kb-alignment.sh app/build/outputs/apk/sideloadApi28/release/app-sideloadApi28-release.apk
           ./scripts/verify-16kb-alignment.sh app/build/outputs/apk/modernApi35/release/app-modernApi35-release.apk
@@ -128,10 +128,14 @@ jobs:
           cat > /tmp/release_notes.md <<'NOTES_EOF'
           ## Yonux (`io.yonuxos`) — Dual-Flavor APK + Signed Runtime Packs
 
-          Automated verified build of Yonux (`io.yonuxos`):
-          - `sideloadApi28` (**Recommended**, `targetSdk = 28`) & `modernApi35` (`targetSdk = 35`) Release APKs — 16 KB ELF aligned & `zipalign -P 16` verified
-          - Bundled Ed25519-signed relocated `termux-pacman` bootstrap (`0` stale `/data/data/com.termux` refs)
-          - 4 Ed25519-signed on-demand packs: `pack-glibc-arm64`, `pack-gpu-turnip-zink-arm64`, `pack-box64-arm64`, `driver-turnip-adrenotools-bionic`
+          Automated verified build of Yonux (`io.yonuxos`) signed with the permanent release keystore (in-place upgrade from `v0.2.0+` without uninstall):
+          - `sideloadApi28` (**Recommended**, `targetSdk = 28`) & `modernApi35` (`targetSdk = 35`) Release APKs — 16 KB ELF aligned, `zipalign -P 16` verified, Play Protect clean (no `BIND_ACCESSIBILITY_SERVICE` / `REQUEST_INSTALL_PACKAGES`)
+          - Bundled Ed25519-signed relocated `termux-pacman` bootstrap (`0` stale `/data/data/com.termux` refs, automatic in-place overlay upgrade, auto `pacman-key --init && --populate`)
+          - Multi-mirror `yonux-pkg` fallback (`ftp.agdsn.de` → `mirror.clarkson.edu` → `sync.termux-pacman.dev`, <= 8s timeout per mirror) & `pack-ctl` defaulting to `arisynn/yonux/releases/latest/download`
+          - Fixed `fake-root` (ABI-safe `LD_PRELOAD` preservation + Bionic `PT_INTERP` guard) + `sudo` shim (`-E`, `-u root`, `-s`, `--`)
+          - Fixed `grun` non-ELF `#!` script execution (`grun ldd --version`)
+          - New `yonuxos [--root]` clean Glibc-first Linux PC session (`YONUXOS_MODE=1`, `/etc/os-release` YonuxOS, scrubbed `uname -a`, `/proc/self/attr/current` -> `ENOENT`, no `/system/bin` in `$PATH`)
+          - 5 Ed25519-signed on-demand packs: `pack-glibc-arm64`, `pack-gpu-turnip-zink-arm64`, `pack-box64-arm64`, `driver-turnip-adrenotools-bionic`, `pack-x11-audio-virgl-bionic`
           - `index.json`, `pubkey.hex`, and `SHA256SUMS.txt`
           NOTES_EOF
           gh release delete "${TAG}" --yes >/dev/null 2>&1 || true

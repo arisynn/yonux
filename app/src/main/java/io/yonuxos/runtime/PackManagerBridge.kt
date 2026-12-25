@@ -1,10 +1,17 @@
 package io.yonuxos.runtime
 
 import android.content.Context
+import android.system.Os
+import android.util.Log
+import io.yonuxos.BuildConfig
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 object PackManagerBridge {
+    private const val TAG = "YonuxBootstrap"
+    private val gnupgInitStarted = AtomicBoolean(false)
+
     init {
         System.loadLibrary("packmgr_jni")
     }
@@ -28,29 +35,37 @@ object PackManagerBridge {
     /**
      * Extracts the bundled Ed25519-signed `bootstrap-tui-bionic.tar.zst` on first launch
      * through the Rust `packmgr` engine (anti-ZipSlip + 16KB ELF check + atomic swap).
+     *
+     * On in-place APK upgrades (e.g. `0.2.0` -> `0.2.1`), safely overlays only Yonux core
+     * binaries, shims, mirrorlists, and config files without removing user packages or `$HOME`,
+     * and auto-initializes `$PREFIX/etc/pacman.d/gnupg` once via `pacman-key`.
      */
     fun ensureBootstrapInstalled(context: Context): Result<Unit> {
         val prefix = prefixDir(context)
         val home = homeDir(context)
         val marker = File(prefix, "bin/termctl")
+        val versionStamp = File(prefix, "etc/.yonux_bootstrap_version")
+        val currentVersion = BuildConfig.VERSION_NAME
+
         if (marker.exists() && marker.canExecute()) {
             home.mkdirs()
-            return Result.success(Unit)
+            val installedVersion = runCatching { versionStamp.readText().trim() }.getOrDefault("")
+            if (installedVersion == currentVersion) {
+                ensureGnupgInitializedAsync(prefix, home)
+                return Result.success(Unit)
+            }
+            // In-place upgrade: verify signed bootstrap into staging and overlay Yonux core files only.
+            val upgradeRes = upgradeBootstrapOverlay(context, prefix, home, currentVersion)
+            ensureGnupgInitializedAsync(prefix, home)
+            return upgradeRes
         }
 
         val cache = File(context.cacheDir, "bootstrap_stage").apply { mkdirs() }
         val archiveFile = File(cache, "bootstrap-tui-bionic.tar.zst")
         val sigFile = File(cache, "bootstrap-tui-bionic.sig")
         return try {
-            context.assets.open("bootstrap/bootstrap-tui-bionic.tar.zst").use { input ->
-                archiveFile.outputStream().use { output -> input.copyTo(output) }
-            }
-            context.assets.open("bootstrap/bootstrap-tui-bionic.sig").use { input ->
-                sigFile.outputStream().use { output -> input.copyTo(output) }
-            }
-            val pubKeyHex = context.assets.open("bootstrap/pubkey.hex").bufferedReader().use {
-                it.readText().trim()
-            }
+            copyBootstrapAssets(context, archiveFile, sigFile)
+            val pubKeyHex = readBootstrapPubkey(context)
 
             val jsonRaw = nativeVerifyAndExtractPack(
                 archiveFile.absolutePath,
@@ -66,6 +81,13 @@ object PackManagerBridge {
                 home.mkdirs()
                 File(prefix, "tmp/.X11-unix").mkdirs()
                 File(prefix, "tmp/runtime").mkdirs()
+                File(prefix, "etc/pacman.d/gnupg").mkdirs()
+                runCatching { Os.chmod(File(prefix, "etc/pacman.d/gnupg").absolutePath, 0x1c0) } // 0700
+                runCatching {
+                    versionStamp.parentFile?.mkdirs()
+                    versionStamp.writeText("$currentVersion\n")
+                }
+                ensureGnupgInitializedAsync(prefix, home)
                 Result.success(Unit)
             }
         } catch (t: Throwable) {
@@ -74,5 +96,179 @@ object PackManagerBridge {
             archiveFile.delete()
             sigFile.delete()
         }
+    }
+
+    private fun upgradeBootstrapOverlay(
+        context: Context,
+        prefix: File,
+        home: File,
+        currentVersion: String
+    ): Result<Unit> {
+        val cache = File(context.cacheDir, "bootstrap_upgrade").apply { mkdirs() }
+        val archiveFile = File(cache, "bootstrap-tui-bionic.tar.zst")
+        val sigFile = File(cache, "bootstrap-tui-bionic.sig")
+        val staging = File(cache, "stage_${System.currentTimeMillis()}")
+        return try {
+            copyBootstrapAssets(context, archiveFile, sigFile)
+            val pubKeyHex = readBootstrapPubkey(context)
+            val jsonRaw = nativeVerifyAndExtractPack(
+                archiveFile.absolutePath,
+                sigFile.absolutePath,
+                pubKeyHex,
+                staging.absolutePath,
+                true
+            )
+            val json = JSONObject(jsonRaw)
+            if (!json.optBoolean("ok", false)) {
+                return Result.failure(
+                    IllegalStateException(json.optString("error", "Bootstrap upgrade verify failed"))
+                )
+            }
+
+            val coreFiles = listOf(
+                "bin/termctl",
+                "bin/pkg",
+                "lib/libtermux_exec.so",
+                "lib/libandroid-shmem.so",
+                "etc/pacman.conf",
+                "etc/pacman.d/mirrorlist",
+                "etc/pacman.d/mirrorlist-glibc",
+                "etc/pacman.d/mirrorlist-yonux",
+                "etc/pack_pubkey.hex",
+                "etc/profile",
+                "glibc/etc/os-release",
+                "glibc/etc/ld.so.preload",
+                "glibc/etc/passwd",
+                "glibc/etc/group",
+                "glibc/etc/profile",
+                "glibc/lib/libglibc_compat.so",
+                "glibc/lib/libfakeroot_state.so"
+            )
+            for (rel in coreFiles) {
+                val src = File(staging, rel)
+                if (!src.isFile) continue
+                val dst = File(prefix, rel)
+                dst.parentFile?.mkdirs()
+                val tmpDst = File(dst.parentFile, ".${dst.name}.new")
+                src.inputStream().use { input ->
+                    tmpDst.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (rel.startsWith("bin/") || rel.endsWith(".so")) {
+                    tmpDst.setExecutable(true, false)
+                }
+                if (!tmpDst.renameTo(dst)) {
+                    dst.delete()
+                    tmpDst.renameTo(dst)
+                }
+            }
+
+            val binAliases = listOf(
+                "yonuxctl", "yonux-pkg", "x11-start", "x11-stop", "pack-ctl", "gpu-driver",
+                "perf-run", "grun", "run-x64", "fake-root", "sudo", "yonuxos",
+                "as-shell", "fix-phantom-killer"
+            )
+            for (alias in binAliases) {
+                replaceSymlink(File(prefix, "bin/$alias"), "termctl")
+            }
+            replaceSymlink(File(prefix, "glibc/bin/sudo"), "../../bin/termctl")
+            replaceSymlink(File(prefix, "glibc/bin/yonuxos"), "../../bin/termctl")
+            if (File(prefix, "glibc/bin/bash").exists() && !File(prefix, "glibc/bin/sh").exists()) {
+                replaceSymlink(File(prefix, "glibc/bin/sh"), "bash")
+            }
+
+            home.mkdirs()
+            File(prefix, "tmp/.X11-unix").mkdirs()
+            File(prefix, "tmp/runtime").mkdirs()
+            File(prefix, "etc/pacman.d/gnupg").mkdirs()
+            runCatching { Os.chmod(File(prefix, "etc/pacman.d/gnupg").absolutePath, 0x1c0) }
+            File(prefix, "etc/.yonux_bootstrap_version").writeText("$currentVersion\n")
+            Log.i(TAG, "In-place bootstrap core overlay upgraded to $currentVersion")
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Bootstrap upgrade overlay failed: ${t.message}", t)
+            Result.failure(t)
+        } finally {
+            archiveFile.delete()
+            sigFile.delete()
+            staging.deleteRecursively()
+        }
+    }
+
+    private fun replaceSymlink(linkFile: File, target: String) {
+        runCatching {
+            linkFile.parentFile?.mkdirs()
+            if (linkFile.exists() || runCatching { Os.lstat(linkFile.absolutePath); true }.getOrDefault(false)) {
+                linkFile.delete()
+            }
+            Os.symlink(target, linkFile.absolutePath)
+        }
+    }
+
+    private fun copyBootstrapAssets(context: Context, archiveFile: File, sigFile: File) {
+        context.assets.open("bootstrap/bootstrap-tui-bionic.tar.zst").use { input ->
+            archiveFile.outputStream().use { output -> input.copyTo(output) }
+        }
+        context.assets.open("bootstrap/bootstrap-tui-bionic.sig").use { input ->
+            sigFile.outputStream().use { output -> input.copyTo(output) }
+        }
+    }
+
+    private fun readBootstrapPubkey(context: Context): String {
+        return context.assets.open("bootstrap/pubkey.hex").bufferedReader().use {
+            it.readText().trim()
+        }
+    }
+
+    /**
+     * Ensures `$PREFIX/etc/pacman.d/gnupg` exists and runs `pacman-key --init && pacman-key --populate`
+     * automatically once on initial bootstrap (or on first launch after upgrade if uninitialized).
+     */
+    fun ensureGnupgInitializedAsync(prefix: File, home: File) {
+        val gnupgDir = File(prefix, "etc/pacman.d/gnupg")
+        runCatching {
+            gnupgDir.mkdirs()
+            Os.chmod(gnupgDir.absolutePath, 0x1c0) // 0700
+        }
+        val doneMarker = File(gnupgDir, ".yonux_init_done")
+        if (doneMarker.exists()) return
+        val pacmanKey = File(prefix, "bin/pacman-key")
+        val bashBin = File(prefix, "bin/bash")
+        if (!pacmanKey.exists() || !bashBin.exists()) return
+        if (!gnupgInitStarted.compareAndSet(false, true)) return
+
+        Thread({
+            try {
+                val logFile = File(prefix, "tmp/pacman-key-init.log")
+                logFile.parentFile?.mkdirs()
+                val pb = ProcessBuilder(
+                    bashBin.absolutePath,
+                    "-c",
+                    "mkdir -p \"\$PREFIX/etc/pacman.d/gnupg\" && chmod 700 \"\$PREFIX/etc/pacman.d/gnupg\" && " +
+                        "pacman-key --init && pacman-key --populate && " +
+                        "touch \"\$PREFIX/etc/pacman.d/gnupg/.yonux_init_done\""
+                )
+                pb.directory(home)
+                pb.redirectErrorStream(true)
+                pb.redirectOutput(logFile)
+                val env = pb.environment()
+                env["PREFIX"] = prefix.absolutePath
+                env["GLIBC_PREFIX"] = "${prefix.absolutePath}/glibc"
+                env["HOME"] = home.absolutePath
+                env["TMPDIR"] = "${prefix.absolutePath}/tmp"
+                env["PATH"] = "${prefix.absolutePath}/bin:${prefix.absolutePath}/glibc/bin:/system/bin"
+                val libExec = File(prefix, "lib/libtermux_exec.so")
+                if (libExec.exists()) {
+                    env["LD_PRELOAD"] = libExec.absolutePath
+                }
+                val rc = pb.start().waitFor()
+                Log.i(TAG, "Auto pacman-key init finished with exit=$rc")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Auto pacman-key init error: ${t.message}")
+            } finally {
+                if (!doneMarker.exists()) {
+                    gnupgInitStarted.set(false)
+                }
+            }
+        }, "yonux-gnupg-init").apply { isDaemon = true }.start()
     }
 }

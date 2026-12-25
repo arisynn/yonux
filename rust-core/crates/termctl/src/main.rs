@@ -16,9 +16,8 @@ fn main() {
 
     let (cmd, rest): (&str, &[String]) = match invoked.as_str() {
         "x11-start" | "x11-stop" | "pack-ctl" | "gpu-driver" | "perf-run" | "grun"
-        | "run-x64" | "as-shell" | "fix-phantom-killer" | "yonux-pkg" | "fake-root" => {
-            (invoked.as_str(), &args[1..])
-        }
+        | "run-x64" | "as-shell" | "fix-phantom-killer" | "yonux-pkg" | "fake-root" | "sudo"
+        | "yonuxos" => (invoked.as_str(), &args[1..]),
         _ => {
             if args.len() < 2 {
                 print_help();
@@ -37,6 +36,8 @@ fn main() {
         "grun" => launchers::run_grun(rest),
         "run-x64" => launchers::run_x64(rest),
         "fake-root" => launchers::run_fake_root(rest),
+        "sudo" => launchers::run_sudo(rest),
+        "yonuxos" => launchers::run_yonuxos(rest),
         "as-shell" => launchers::run_as_shell(rest),
         "fix-phantom-killer" => launchers::run_fix_phantom_killer(),
         "yonux-pkg" => yonux_pkg::run_yonux_pkg(rest),
@@ -97,20 +98,22 @@ fn run_extract_pkg(args: &[String]) -> i32 {
 
 fn print_help() {
     println!(
-        "Yonux Control CLI (yonuxctl / termctl v0.3.0)\n\
+        "Yonux Control CLI (yonuxctl / termctl v0.2.1)\n\
          Subcommands / symlinks:\n\
          \x20 yonux-pkg <update|search|info|install> [pkg...]\n\
-         \x20 relocate <dir>\n\
-         \x20 extract-pkg <pkg.tar.xz|zst> <prefix_dir> [--no-16kb]\n\
+         \x20 yonuxos [--root] [-c <cmd>]\n\
+         \x20 sudo [-E] [-u root] [-s|-i] [--] <command> [args...]\n\
+         \x20 fake-root <glibc-command> [args...]\n\
+         \x20 grun <glibc-binary-or-script> [args...]\n\
+         \x20 run-x64 [--profile=fast|compat] <x86_64-binary> [args...]\n\
+         \x20 pack-ctl <fetch|keygen|sign|verify|install|status> ...\n\
          \x20 x11-start [--gpu=auto|turnip|vkproxy|virgl|software] [--dpi=N] [wm/app]\n\
          \x20 x11-stop\n\
-         \x20 pack-ctl <fetch|keygen|sign|verify|install|status> ...\n\
          \x20 gpu-driver <inspect|install|list> ...\n\
          \x20 perf-run <command> [args...]\n\
-         \x20 grun <glibc-binary> [args...]\n\
-         \x20 run-x64 [--profile=fast|compat] <x86_64-binary> [args...]\n\
-         \x20 fake-root <command> [args...]\n\
          \x20 as-shell [--pair <host:port> <code> | --bootstrap <host:port> | <cmd>]\n\
-         \x20 fix-phantom-killer"
+         \x20 fix-phantom-killer\n\
+         \x20 relocate <dir>\n\
+         \x20 extract-pkg <pkg.tar.xz|zst> <prefix_dir> [--no-16kb]"
     );
 }
