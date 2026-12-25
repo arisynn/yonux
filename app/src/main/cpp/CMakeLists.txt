@@ -10,10 +10,6 @@ add_subdirectory(third_party/libadrenotools)
 add_library(yonux_pty SHARED pty/pty_jni.c)
 target_link_libraries(yonux_pty log)
 
-# X11 Lorie / DRI3 AHardwareBuffer + sync_file fence bridge (loaded strictly inside :x11 process)
-add_library(yonux_xlorie SHARED xlorie/xlorie_jni.cpp)
-target_link_libraries(yonux_xlorie android log)
-
 # Host Vulkan / VirGL proxy & hardware capability prober linked with real libadrenotools
 add_library(yonux_vkproxy SHARED vkproxy/vkproxy_host_jni.cpp)
 target_include_directories(yonux_vkproxy PRIVATE third_party/libadrenotools/include)

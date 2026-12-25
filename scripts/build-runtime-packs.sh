@@ -411,6 +411,81 @@ tar -C "${TURNIP_STAGE}" -cf - . | zstd -19 -T0 -f -o "${TURNIP_OUT}"
 "${HOST_TERMCTL}" pack-ctl sign "${TURNIP_OUT}" "driver-turnip-adrenotools-bionic" "27.0.0-20261225-r2" "${SECRET_FILE}" "${TURNIP_SIG}"
 "${HOST_TERMCTL}" pack-ctl verify "${TURNIP_OUT}" "${TURNIP_SIG}" "${PUBKEY_FILE}" --check-16kb
 
+echo "=== Step 4b: Building signed pack-x11-audio-virgl-bionic (PulseAudio AAudio + VirGL + ANGLE) ==="
+AUDIO_VIRGL_STAGE="${WORK_DIR}/stage_x11_audio_virgl"
+mkdir -p "${AUDIO_VIRGL_STAGE}"
+python3 - "${CACHE_DIR}" "${AUDIO_VIRGL_STAGE}" "${HOST_TERMCTL}" <<'PYEOF'
+import hashlib, json, os, subprocess, sys, urllib.request
+cache, dest, termctl = sys.argv[1], sys.argv[2], sys.argv[3]
+main_idx = json.loads(open(os.path.join(cache, "main.json")).read())
+
+def strip_ver(d):
+    for sep in ("=", "<", ">", ":"):
+        d = d.split(sep, 1)[0]
+    return d.strip()
+
+def get_deps(entry):
+    d = entry.get("DEPENDS") or []
+    if isinstance(d, str):
+        return [strip_ver(x) for x in d.split() if x.strip()]
+    return [strip_ver(x) for x in d if x.strip()]
+
+# Skip core packages already present in bootstrap-tui-bionic
+skip = {"bash", "coreutils", "libandroid-support", "libiconv", "ncurses", "openssl", "zlib", "libbz2", "liblzma", "zstd", "libcurl", "libc++"}
+roots = ["pulseaudio", "virglrenderer-android"]
+order, seen = [], set()
+stack = list(reversed(roots))
+while stack:
+    n = stack.pop()
+    if n in seen or n in skip or n not in main_idx:
+        continue
+    seen.add(n)
+    for dep in get_deps(main_idx[n]):
+        if dep not in seen and dep not in skip:
+            stack.append(dep)
+    order.append(n)
+
+print(f"Resolved {len(order)} main packages for Audio+VirGL: {order}")
+for n in order:
+    e = main_idx[n]
+    fn = e["FILENAME"]
+    pkg_path = os.path.join(cache, fn)
+    if not os.path.exists(pkg_path):
+        url = f"https://sync.termux-pacman.dev/main/aarch64/{fn}"
+        print(f"  Downloading main/{n} ({e['CSIZE']} bytes)...")
+        urllib.request.urlretrieve(url, pkg_path)
+    actual = hashlib.sha256(open(pkg_path, "rb").read()).hexdigest()
+    assert actual.lower() == e["SHA256SUM"].lower(), f"SHA256 mismatch for {fn}"
+    subprocess.check_call([termctl, "extract-pkg", pkg_path, dest])
+PYEOF
+
+mkdir -p "${AUDIO_VIRGL_STAGE}/etc/pulse"
+cat > "${AUDIO_VIRGL_STAGE}/etc/pulse/default.pa" <<'EOF'
+# Yonux On-Demand PulseAudio AAudio profile
+load-module module-native-protocol-unix auth-anonymous=1 socket=/data/data/io.yonuxos/files/usr/tmp/pulse.sock
+load-module module-aaudio-sink
+EOF
+"${HOST_TERMCTL}" relocate "${AUDIO_VIRGL_STAGE}" >/dev/null
+python3 - "${AUDIO_VIRGL_STAGE}" <<'PYEOF'
+import os, sys
+root = sys.argv[1]
+prefix = "/data/data/io.yonuxos/files/usr/"
+for dp, dn, fns in os.walk(root):
+    for fn in fns:
+        p = os.path.join(dp, fn)
+        if os.path.islink(p):
+            t = os.readlink(p)
+            if t.startswith(prefix):
+                rel_t = os.path.relpath(os.path.join(root, t[len(prefix):]), dp)
+                os.unlink(p)
+                os.symlink(rel_t, p)
+PYEOF
+AV_OUT="${PACKS_OUT}/pack-x11-audio-virgl-bionic.tar.zst"
+AV_SIG="${PACKS_OUT}/pack-x11-audio-virgl-bionic.sig"
+tar -C "${AUDIO_VIRGL_STAGE}" -cf - . | zstd -19 -T0 -f -o "${AV_OUT}"
+"${HOST_TERMCTL}" pack-ctl sign "${AV_OUT}" "pack-x11-audio-virgl-bionic" "17.0-virgl1.3-yonux1" "${SECRET_FILE}" "${AV_SIG}"
+"${HOST_TERMCTL}" pack-ctl verify "${AV_OUT}" "${AV_SIG}" "${PUBKEY_FILE}" --check-16kb
+
 echo "=== Step 5: Generating dist/packs/index.json ==="
 python3 - "${PACKS_OUT}" <<'PYEOF'
 import json, os, sys

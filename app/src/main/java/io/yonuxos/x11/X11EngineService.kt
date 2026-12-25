@@ -25,6 +25,7 @@ class X11EngineService : Service() {
     private var customAdrenoDriverLoaded = false
     private var lastClipboardFromAndroid: String = ""
     private var xorgProcess: java.lang.Process? = null
+    private var virglProcess: java.lang.Process? = null
     private var pulseProcess: java.lang.Process? = null
 
     private val binder = object : IX11EngineService.Stub() {
@@ -43,7 +44,13 @@ class X11EngineService : Service() {
             if (ok) {
                 AdpfNative.nativeStartSession(Process.myTid(), 8_333_333L) // 120 Hz target budget
                 tryLoadCustomAdrenoDriver()
-                startPulseAudioIfPresent()
+                val selection = resolveCurrentGpuSelection()
+                if (selection.tier == GpuCapabilityProber.GpuTier.TIER2B_VIRGL ||
+                    gpuTier.equals("virgl", ignoreCase = true)
+                ) {
+                    startVirglHostIfPresent(socketDir)
+                }
+                startPulseAudioIfPresent(socketDir)
             }
             return ok
         }
@@ -72,25 +79,7 @@ class X11EngineService : Service() {
         }
 
         override fun getStatusJson(): String {
-            val probeRaw = runCatching { VkProxyNative.nativeProbeHostVulkan() }
-                .getOrDefault("{\"available\":false,\"hasKgsl\":false,\"hasDmaHeap\":false,\"vendorId\":0,\"apiMajor\":0,\"apiMinor\":0,\"deviceName\":\"unknown\"}")
-            val probeObj = JSONObject(probeRaw)
-            val probe = GpuCapabilityProber.GpuProbeResult(
-                available = probeObj.optBoolean("available"),
-                hasKgsl = probeObj.optBoolean("hasKgsl"),
-                hasDmaHeap = probeObj.optBoolean("hasDmaHeap"),
-                vendorId = probeObj.optLong("vendorId").toUInt(),
-                apiMajor = probeObj.optInt("apiMajor"),
-                apiMinor = probeObj.optInt("apiMinor"),
-                deviceName = probeObj.optString("deviceName")
-            )
-            val prefix = PackManagerBridge.prefixDir(this@X11EngineService)
-            val selection = GpuCapabilityProber.selectTier(
-                probe,
-                File(prefix, "glibc").absolutePath,
-                File(prefix, "tmp").absolutePath,
-                currentGpuTier
-            )
+            val selection = resolveCurrentGpuSelection()
             return JSONObject().apply {
                 put("running", serverRunning && (xorgProcess?.isAlive == true))
                 put("pid", Process.myPid())
@@ -99,6 +88,8 @@ class X11EngineService : Service() {
                 put("gpuLabel", selection.tier.label)
                 put("gpuReason", selection.reason)
                 put("customAdrenoLoaded", customAdrenoDriverLoaded)
+                put("virglRunning", virglProcess?.isAlive == true)
+                put("pulseRunning", pulseProcess?.isAlive == true)
                 put("env", JSONObject(selection.env))
                 put("clipboardLen", lastClipboardFromAndroid.length)
             }.toString()
@@ -110,6 +101,8 @@ class X11EngineService : Service() {
             Log.i(TAG, "Shutting down isolated :x11 process pid=${Process.myPid()}")
             runCatching { xorgProcess?.destroyForcibly() }
             xorgProcess = null
+            runCatching { virglProcess?.destroyForcibly() }
+            virglProcess = null
             runCatching { pulseProcess?.destroyForcibly() }
             pulseProcess = null
             AdpfNative.nativeCloseSession()
@@ -117,6 +110,28 @@ class X11EngineService : Service() {
             // Hard exit dedicated :x11 process so Linux kernel reclaims 100.0% RAM & GPU contexts.
             Process.killProcess(Process.myPid())
         }
+    }
+
+    private fun resolveCurrentGpuSelection(): GpuCapabilityProber.GpuSelection {
+        val probeRaw = runCatching { VkProxyNative.nativeProbeHostVulkan() }
+            .getOrDefault("{\"available\":false,\"hasKgsl\":false,\"hasDmaHeap\":false,\"vendorId\":0,\"apiMajor\":0,\"apiMinor\":0,\"deviceName\":\"unknown\"}")
+        val probeObj = JSONObject(probeRaw)
+        val probe = GpuCapabilityProber.GpuProbeResult(
+            available = probeObj.optBoolean("available"),
+            hasKgsl = probeObj.optBoolean("hasKgsl"),
+            hasDmaHeap = probeObj.optBoolean("hasDmaHeap"),
+            vendorId = probeObj.optLong("vendorId").toUInt(),
+            apiMajor = probeObj.optInt("apiMajor"),
+            apiMinor = probeObj.optInt("apiMinor"),
+            deviceName = probeObj.optString("deviceName")
+        )
+        val prefix = PackManagerBridge.prefixDir(this)
+        return GpuCapabilityProber.selectTier(
+            probe,
+            File(prefix, "glibc").absolutePath,
+            File(prefix, "tmp").absolutePath,
+            currentGpuTier
+        )
     }
 
     /**
@@ -206,20 +221,104 @@ class X11EngineService : Service() {
         Log.i(TAG, "Custom AdrenoTools driver ${soFile.name}: loaded=$customAdrenoDriverLoaded")
     }
 
-    private fun startPulseAudioIfPresent() {
+    /**
+     * Starts real `virgl_test_server_android` (ANGLE Vulkan/GLES host backend) for Tier 2B
+     * non-Adreno GPUs (ARM Mali, PowerVR, Samsung Xclipse).
+     */
+    private fun startVirglHostIfPresent(socketDir: String) {
+        if (virglProcess?.isAlive == true) return
         val prefix = PackManagerBridge.prefixDir(this)
+        val virglBin = listOf(
+            File(prefix, "bin/virgl_test_server_android"),
+            File(prefix, "libexec/virglrenderer/virgl_test_server")
+        ).firstOrNull { it.exists() && it.canExecute() } ?: return
+
+        val virglSock = File(socketDir, "virgl.sock")
+        if (virglSock.exists()) runCatching { virglSock.delete() }
+
+        val angleVk = File(prefix, "opt/angle-android/vulkan")
+        val angleGl = File(prefix, "opt/angle-android/gl")
+        val angleDir = when {
+            angleVk.isDirectory -> angleVk.absolutePath
+            angleGl.isDirectory -> angleGl.absolutePath
+            else -> ""
+        }
+
+        runCatching {
+            val pb = ProcessBuilder(
+                virglBin.absolutePath,
+                "--socket-path",
+                virglSock.absolutePath,
+                "--use-egl-surfaceless"
+            )
+            val env = pb.environment()
+            env["PREFIX"] = prefix.absolutePath
+            env["TMPDIR"] = socketDir
+            env["VTEST_SOCKET_NAME"] = virglSock.absolutePath
+            val ldPaths = listOf(angleDir, File(prefix, "lib").absolutePath)
+                .filter { it.isNotEmpty() }
+                .joinToString(":")
+            env["LD_LIBRARY_PATH"] = ldPaths
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            virglProcess = proc
+            Thread({
+                runCatching {
+                    proc.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { Log.i(TAG, "[VirGL] $it") }
+                    }
+                }
+            }, "YonuxVirglLog").apply { isDaemon = true; start() }
+            Log.i(TAG, "VirGL host server started at ${virglSock.absolutePath}")
+        }.onFailure { err ->
+            Log.w(TAG, "VirGL host server start failed: ${err.message}")
+        }
+    }
+
+    private fun startPulseAudioIfPresent(socketDir: String) {
+        if (pulseProcess?.isAlive == true) return
+        val prefix = PackManagerBridge.prefixDir(this)
+        val home = PackManagerBridge.homeDir(this)
         val paBin = File(prefix, "bin/pulseaudio")
+        if (!paBin.exists() || !paBin.canExecute()) return
+
         val paCfg = File(prefix, "etc/pulse/default.pa")
-        if (paBin.exists() && paBin.canExecute() && paCfg.exists()) {
+        if (!paCfg.exists()) {
+            paCfg.parentFile?.mkdirs()
             runCatching {
-                pulseProcess = ProcessBuilder(
-                    paBin.absolutePath,
-                    "--exit-idle-time=60",
-                    "-n",
-                    "-F",
-                    paCfg.absolutePath
-                ).start()
+                paCfg.writeText(
+                    "load-module module-native-protocol-unix auth-anonymous=1 socket=$socketDir/pulse.sock\n" +
+                        "load-module module-aaudio-sink\n"
+                )
             }
+        }
+        runCatching {
+            val pb = ProcessBuilder(
+                paBin.absolutePath,
+                "--exit-idle-time=60",
+                "-n",
+                "-F",
+                paCfg.absolutePath
+            )
+            val env = pb.environment()
+            env["PREFIX"] = prefix.absolutePath
+            env["HOME"] = home.absolutePath
+            env["TMPDIR"] = socketDir
+            env["XDG_RUNTIME_DIR"] = File(socketDir, "runtime").apply { mkdirs() }.absolutePath
+            env["LD_LIBRARY_PATH"] = File(prefix, "lib").absolutePath
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            pulseProcess = proc
+            Thread({
+                runCatching {
+                    proc.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { Log.i(TAG, "[PulseAudio] $it") }
+                    }
+                }
+            }, "YonuxPulseLog").apply { isDaemon = true; start() }
+            Log.i(TAG, "PulseAudio AAudio started (socket=$socketDir/pulse.sock)")
+        }.onFailure { err ->
+            Log.w(TAG, "PulseAudio start failed: ${err.message}")
         }
     }
 

@@ -30,11 +30,15 @@ fn resolve_pack_alias(name: &str) -> Vec<&'static str> {
         "turnip" | "adrenotools" | "driver-turnip-adrenotools-bionic" => {
             vec!["driver-turnip-adrenotools-bionic"]
         }
+        "audio" | "virgl" | "x11-audio-virgl" | "pack-x11-audio-virgl-bionic" => {
+            vec!["pack-x11-audio-virgl-bionic"]
+        }
         "all" => vec![
             "pack-glibc-arm64",
             "pack-gpu-turnip-zink-arm64",
             "pack-box64-arm64",
             "driver-turnip-adrenotools-bionic",
+            "pack-x11-audio-virgl-bionic",
         ],
         _ => Vec::new(),
     }
@@ -391,6 +395,8 @@ pub fn run_pack_ctl(args: &[String]) -> i32 {
             println!("gpu:    {}", if prefix.join("glibc/share/vulkan/icd.d/freedreno_icd.aarch64.json").exists() { "installed" } else { "not installed" });
             println!("box64:  {}", if prefix.join("glibc/bin/box64").exists() { "installed" } else { "not installed" });
             println!("turnip: {}", if prefix.join("drivers/bionic-adrenotools").exists() { "installed" } else { "not installed" });
+            println!("audio:  {}", if prefix.join("bin/pulseaudio").exists() { "installed" } else { "not installed" });
+            println!("virgl:  {}", if prefix.join("bin/virgl_test_server_android").exists() { "installed" } else { "not installed" });
             0
         }
         other => {
@@ -413,7 +419,15 @@ mod tests {
             resolve_pack_alias("turnip"),
             vec!["driver-turnip-adrenotools-bionic"]
         );
-        assert_eq!(resolve_pack_alias("all").len(), 4);
+        assert_eq!(
+            resolve_pack_alias("audio"),
+            vec!["pack-x11-audio-virgl-bionic"]
+        );
+        assert_eq!(
+            resolve_pack_alias("virgl"),
+            vec!["pack-x11-audio-virgl-bionic"]
+        );
+        assert_eq!(resolve_pack_alias("all").len(), 5);
         assert!(resolve_pack_alias("unknown").is_empty());
 
         let sample = r#"{

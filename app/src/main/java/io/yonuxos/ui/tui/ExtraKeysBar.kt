@@ -1,93 +1,150 @@
 package io.yonuxos.ui.tui
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.view.Gravity
-import android.widget.Button
-import android.widget.HorizontalScrollView
+import android.view.MotionEvent
 import android.widget.LinearLayout
+import android.widget.TextView
+import java.io.File
 
 /**
- * Customizable Extra Keys row (`ESC`, `CTRL`, `ALT`, `TAB`, `-`, `/`, arrows, etc.)
- * with sticky CTRL/ALT modifier toggles for productive tmux/nvim usage on touchscreens.
+ * 2-row configurable Extra Keys bar (`~/.yonux/extra-keys.json`) with sticky CTRL/ALT modifiers
+ * and vertical swipe-up gestures for alternate symbols (`/` -> `\`, `-` -> `_`, `TAB` -> `S-TAB`, etc.).
  */
 class ExtraKeysBar(
     context: Context,
     private val onKeySequence: (String) -> Unit
-) : HorizontalScrollView(context) {
+) : LinearLayout(context) {
 
     var ctrlActive = false
         private set
     var altActive = false
         private set
 
-    private val buttons = mutableMapOf<String, Button>()
+    private val modifierViews = mutableMapOf<String, TextView>()
+    private val swipeThresholdPx = 28f * resources.displayMetrics.density
 
     init {
-        isHorizontalScrollBarEnabled = false
+        orientation = VERTICAL
         setBackgroundColor(Color.parseColor("#161B22"))
+        setPadding(6, 4, 6, 6)
+        renderRows(ExtraKeysConfig.DEFAULT_ROWS)
+    }
 
-        val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(8, 6, 8, 6)
+    fun reloadFromHome(homeDir: File) {
+        val cfgFile = File(homeDir, ".yonux/extra-keys.json")
+        val rows = if (cfgFile.isFile) {
+            runCatching { ExtraKeysConfig.parseJson(cfgFile.readText()) }
+                .getOrElse { ExtraKeysConfig.DEFAULT_ROWS }
+        } else {
+            ExtraKeysConfig.DEFAULT_ROWS
         }
+        renderRows(rows)
+    }
 
-        val keys = listOf(
-            "ESC" to "\u001b",
-            "CTRL" to "",
-            "ALT" to "",
-            "TAB" to "\t",
-            "-" to "-",
-            "/" to "/",
-            "|" to "|",
-            "~" to "~",
-            "LEFT" to "\u001b[D",
-            "DOWN" to "\u001b[B",
-            "UP" to "\u001b[A",
-            "RIGHT" to "\u001b[C",
-            "HOME" to "\u001b[H",
-            "END" to "\u001b[F"
-        )
+    @SuppressLint("ClickableViewAccessibility")
+    private fun renderRows(rows: List<List<ExtraKeySpec>>) {
+        removeAllViews()
+        modifierViews.clear()
 
-        keys.forEach { (label, seq) ->
-            val btn = Button(context).apply {
-                text = label
-                textSize = 12f
-                typeface = Typeface.MONOSPACE
-                isAllCaps = false
-                setTextColor(Color.parseColor("#E6EDF3"))
-                setBackgroundColor(Color.parseColor("#21262D"))
-                minWidth = 0
-                minimumWidth = 0
-                minHeight = 0
-                minimumHeight = 0
-                setPadding(22, 12, 22, 12)
-                setOnClickListener {
-                    when (label) {
-                        "CTRL" -> {
-                            ctrlActive = !ctrlActive
-                            updateModifierStyle("CTRL", ctrlActive)
+        rows.forEachIndexed { rowIdx, keys ->
+            val rowLayout = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            keys.forEachIndexed { keyIdx, spec ->
+                val keyView = TextView(context).apply {
+                    text = formatKeyLabel(spec)
+                    textSize = 12f
+                    typeface = Typeface.MONOSPACE
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.parseColor("#E6EDF3"))
+                    setBackgroundColor(Color.parseColor("#21262D"))
+                    setPadding(4, 10, 4, 10)
+                    isClickable = true
+                    isFocusable = false
+                }
+
+                var downY = 0f
+                keyView.setOnTouchListener { v, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downY = event.y
+                            if (!spec.isModifier) {
+                                v.setBackgroundColor(Color.parseColor("#30363D"))
+                            }
+                            true
                         }
-                        "ALT" -> {
-                            altActive = !altActive
-                            updateModifierStyle("ALT", altActive)
+                        MotionEvent.ACTION_UP -> {
+                            val swipedUp = (downY - event.y) > swipeThresholdPx
+                            if (spec.isModifier) {
+                                toggleModifier(spec.label.uppercase())
+                            } else {
+                                v.setBackgroundColor(Color.parseColor("#21262D"))
+                                val out = if (swipedUp && !spec.altSeq.isNullOrEmpty()) {
+                                    spec.altSeq
+                                } else {
+                                    spec.seq
+                                }
+                                onKeySequence(out)
+                            }
+                            true
                         }
-                        else -> onKeySequence(seq)
+                        MotionEvent.ACTION_CANCEL -> {
+                            if (!spec.isModifier) {
+                                v.setBackgroundColor(Color.parseColor("#21262D"))
+                            }
+                            true
+                        }
+                        else -> true
                     }
                 }
+
+                if (spec.isModifier) {
+                    modifierViews[spec.label.uppercase()] = keyView
+                    updateModifierStyle(spec.label.uppercase(), if (spec.label.equals("CTRL", true)) ctrlActive else altActive)
+                }
+
+                val lp = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (keyIdx < keys.lastIndex) marginEnd = 6
+                }
+                rowLayout.addView(keyView, lp)
             }
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = 8
+            val rowLp = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                if (rowIdx < rows.lastIndex) bottomMargin = 5
             }
-            buttons[label] = btn
-            row.addView(btn, lp)
+            addView(rowLayout, rowLp)
         }
-        addView(row)
+    }
+
+    private fun formatKeyLabel(spec: ExtraKeySpec): CharSequence {
+        val alt = spec.altLabel ?: return spec.label
+        val combined = "${spec.label} $alt"
+        return SpannableString(combined).apply {
+            val altStart = spec.label.length + 1
+            setSpan(RelativeSizeSpan(0.72f), altStart, combined.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(ForegroundColorSpan(Color.parseColor("#7D8590")), altStart, combined.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+
+    private fun toggleModifier(name: String) {
+        when (name) {
+            "CTRL" -> {
+                ctrlActive = !ctrlActive
+                updateModifierStyle("CTRL", ctrlActive)
+            }
+            "ALT" -> {
+                altActive = !altActive
+                updateModifierStyle("ALT", altActive)
+            }
+        }
     }
 
     fun consumeCtrl(): Boolean {
@@ -109,13 +166,13 @@ class ExtraKeysBar(
     }
 
     private fun updateModifierStyle(label: String, active: Boolean) {
-        val btn = buttons[label] ?: return
+        val v = modifierViews[label] ?: return
         if (active) {
-            btn.setBackgroundColor(Color.parseColor("#00E5A3"))
-            btn.setTextColor(Color.parseColor("#0D1117"))
+            v.setBackgroundColor(Color.parseColor("#00E5A3"))
+            v.setTextColor(Color.parseColor("#0D1117"))
         } else {
-            btn.setBackgroundColor(Color.parseColor("#21262D"))
-            btn.setTextColor(Color.parseColor("#E6EDF3"))
+            v.setBackgroundColor(Color.parseColor("#21262D"))
+            v.setTextColor(Color.parseColor("#E6EDF3"))
         }
     }
 }

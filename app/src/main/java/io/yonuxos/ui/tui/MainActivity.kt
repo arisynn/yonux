@@ -5,29 +5,34 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Color
+import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
-import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import com.termux.terminal.TerminalColors
 import com.termux.terminal.TerminalSession
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
+import io.yonuxos.runtime.PackManagerBridge
 import io.yonuxos.service.TerminalForegroundService
+import java.io.File
 
 /**
- * Yonux primary Activity powered by real `termux-app` (`:terminal-emulator` + `:terminal-view`)
- * and lazy-launched real `termux-x11` (`:lorie` Xorg DDX inside isolated `:x11` process).
+ * Yonux primary Activity powered by real `termux-app` (`:terminal-emulator` + `:terminal-view`),
+ * custom Nerd Font & 2-layer swipe-up Extra Keys, Control Center, and lazy-launched real
+ * `termux-x11` (`:lorie` Xorg DDX inside isolated `:x11` process).
  */
 class MainActivity : AppCompatActivity() {
 
@@ -45,6 +50,11 @@ class MainActivity : AppCompatActivity() {
     private var x11Active = false
     private var darkTheme = true
     private var textSizePx = 34
+
+    private val pickFontLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            if (uri != null) importCustomFont(uri)
+        }
 
     private val viewClient = object : TerminalViewClient {
         override fun onScale(scale: Float): Float {
@@ -81,6 +91,7 @@ class MainActivity : AppCompatActivity() {
 
         override fun onEmulatorSet() {
             applyYonuxPalette()
+            applyCustomNerdFont()
         }
 
         override fun logError(tag: String?, message: String?) { android.util.Log.e(tag ?: "YonuxUI", message ?: "") }
@@ -118,9 +129,12 @@ class MainActivity : AppCompatActivity() {
             if (svc.sessions.isEmpty()) {
                 svc.createSession(failsafe = failsafeRequested)
             }
+            val home = PackManagerBridge.homeDir(this@MainActivity)
+            extraKeys.reloadFromHome(home)
             val current = svc.sessions[activeTabIndex.coerceIn(0, svc.sessions.lastIndex)]
             terminalView.attachSession(current)
             applyYonuxPalette()
+            applyCustomNerdFont()
             refreshTabs()
         }
 
@@ -142,6 +156,13 @@ class MainActivity : AppCompatActivity() {
             startService(svcIntent)
         }
         serviceBound = bindService(svcIntent, connection, Context.BIND_AUTO_CREATE)
+    }
+
+    private fun preferredGpuTier(): String =
+        getSharedPreferences(PREFS_UI, MODE_PRIVATE).getString(KEY_GPU_TIER, "auto") ?: "auto"
+
+    private fun savePreferredGpuTier(tier: String) {
+        getSharedPreferences(PREFS_UI, MODE_PRIVATE).edit().putString(KEY_GPU_TIER, tier).apply()
     }
 
     private fun buildUi() {
@@ -190,8 +211,12 @@ class MainActivity : AppCompatActivity() {
             if (x11Active) {
                 startActivity(Intent(this, com.termux.x11.MainActivity::class.java))
             } else {
-                svc.startX11()
+                svc.startX11(gpuTier = preferredGpuTier())
             }
+        })
+
+        topBar.addView(headerButton("⚙") {
+            openControlCenter()
         })
 
         rootLayout.addView(topBar)
@@ -221,6 +246,69 @@ class MainActivity : AppCompatActivity() {
         setContentView(rootLayout)
     }
 
+    private fun openControlCenter() {
+        val home = PackManagerBridge.homeDir(this)
+        YonuxSettingsDialog.show(
+            context = this,
+            currentGpuTier = preferredGpuTier(),
+            onGpuTierSelected = { tier -> savePreferredGpuTier(tier) },
+            onPickNerdFont = {
+                pickFontLauncher.launch(arrayOf("font/ttf", "font/otf", "application/octet-stream", "*/*"))
+            },
+            onWriteDefaultExtraKeys = {
+                val cfgFile = File(home, ".yonux/extra-keys.json")
+                cfgFile.parentFile?.mkdirs()
+                if (!cfgFile.exists()) {
+                    cfgFile.writeText(ExtraKeysConfig.defaultJson())
+                }
+                extraKeys.reloadFromHome(home)
+            },
+            onRunInTerminal = { command ->
+                terminalView.currentSession?.write(command)
+            },
+            onStartX11 = { tier ->
+                boundService?.startX11(gpuTier = tier)
+            },
+            onStopX11 = {
+                boundService?.stopX11()
+            }
+        )
+    }
+
+    private fun importCustomFont(uri: Uri) {
+        val home = PackManagerBridge.homeDir(this)
+        val outFile = File(home, ".yonux/font.ttf").apply { parentFile?.mkdirs() }
+        val ok = runCatching {
+            contentResolver.openInputStream(uri)?.use { input ->
+                outFile.outputStream().use { output -> input.copyTo(output) }
+            }
+            val tf = Typeface.createFromFile(outFile)
+            terminalView.setTypeface(tf)
+            terminalView.onScreenUpdated()
+            true
+        }.getOrElse {
+            outFile.delete()
+            false
+        }
+        Toast.makeText(
+            this,
+            if (ok) "Applied custom Nerd Font (~/.yonux/font.ttf)" else "Invalid font file (.ttf/.otf required)",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun applyCustomNerdFont() {
+        val home = PackManagerBridge.homeDir(this)
+        val candidate = listOf(File(home, ".yonux/font.ttf"), File(home, ".yonux/font.otf"))
+            .firstOrNull { it.isFile && it.length() > 1024L }
+        val tf = if (candidate != null) {
+            runCatching { Typeface.createFromFile(candidate) }.getOrElse { Typeface.MONOSPACE }
+        } else {
+            Typeface.MONOSPACE
+        }
+        terminalView.setTypeface(tf)
+    }
+
     private fun applyYonuxPalette() {
         val bg = if (darkTheme) 0xFF0D1117.toInt() else 0xFFF6F8FA.toInt()
         val fg = if (darkTheme) 0xFFE6EDF3.toInt() else 0xFF1F2328.toInt()
@@ -243,7 +331,7 @@ class MainActivity : AppCompatActivity() {
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            setPadding(18, 6, 18, 6)
+            setPadding(16, 6, 16, 6)
             setTextColor(Color.parseColor("#E6EDF3"))
             setBackgroundColor(Color.parseColor("#21262D"))
             setOnClickListener { onClick() }
@@ -278,5 +366,10 @@ class MainActivity : AppCompatActivity() {
             serviceBound = false
         }
         super.onDestroy()
+    }
+
+    companion object {
+        private const val PREFS_UI = "yonux_ui"
+        private const val KEY_GPU_TIER = "preferred_gpu_tier"
     }
 }
