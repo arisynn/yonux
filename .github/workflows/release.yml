@@ -1,0 +1,142 @@
+name: Yonux Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    name: Build Dual-Flavor APKs + Signed Packs & Publish GitHub Release
+    runs-on: ubuntu-24.04
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Rust (host + aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cross-compile tools, QEMU ARM64, Android NDK r28, & CMake 3.22.1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils zstd patchelf qemu-user
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;28.0.13004108" "cmake;3.22.1"
+
+      - name: Setup Gradle 8.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.8
+
+      - name: Prepare signing keys (secrets or ephemeral release keys)
+        env:
+          YONUX_KEYSTORE_BASE64: ${{ secrets.YONUX_KEYSTORE_BASE64 }}
+          YONUX_STORE_PASSWORD: ${{ secrets.YONUX_STORE_PASSWORD || 'yonuxdevpass' }}
+          YONUX_KEY_PASSWORD: ${{ secrets.YONUX_KEY_PASSWORD || 'yonuxdevpass' }}
+          YONUX_PACK_SECRET_KEY: ${{ secrets.YONUX_PACK_SECRET_KEY }}
+          YONUX_PACK_PUBKEY_HEX: ${{ secrets.YONUX_PACK_PUBKEY_HEX }}
+        run: |
+          mkdir -p secrets
+          if [[ -n "${YONUX_KEYSTORE_BASE64}" ]]; then
+            echo "${YONUX_KEYSTORE_BASE64}" | base64 -d > secrets/yonux-release.jks
+          else
+            keytool -genkeypair -v -keystore secrets/yonux-release.jks \
+              -alias yonux -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "${YONUX_STORE_PASSWORD:-yonuxdevpass}" \
+              -keypass "${YONUX_KEY_PASSWORD:-yonuxdevpass}" \
+              -dname "CN=Yonux, OU=Terminal, O=Yonux Project, L=Jakarta, ST=JK, C=ID"
+          fi
+          if [[ -n "${YONUX_PACK_SECRET_KEY}" && -n "${YONUX_PACK_PUBKEY_HEX}" ]]; then
+            printf '%s\n' "${YONUX_PACK_SECRET_KEY}" > secrets/yonux_pack_secret.key
+            printf '%s\n' "${YONUX_PACK_PUBKEY_HEX}" > secrets/yonux_pack_pubkey.hex
+            chmod 600 secrets/yonux_pack_secret.key
+          fi
+
+      - name: Test & cross-compile Rust core + pure-C ARM64 16KB shims
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/28.0.13004108"
+          cargo test --manifest-path rust-core/Cargo.toml --workspace
+          ./scripts/test-native-shims.sh
+          ./scripts/build-rust-android.sh
+
+      - name: Build real relocated bootstrap & 4 Ed25519-signed on-demand packs + QEMU tests
+        run: |
+          ./scripts/build-runtime-packs.sh
+          ./scripts/test-arm64-qemu.sh
+
+      - name: Run unit tests & build dual-flavor Release APKs (sideloadApi28 + modernApi35)
+        env:
+          YONUX_STORE_PASSWORD: ${{ secrets.YONUX_STORE_PASSWORD || 'yonuxdevpass' }}
+          YONUX_KEY_PASSWORD: ${{ secrets.YONUX_KEY_PASSWORD || 'yonuxdevpass' }}
+        run: |
+          gradle testSideloadApi28DebugUnitTest testModernApi35DebugUnitTest \
+            assembleSideloadApi28Release assembleModernApi35Release --no-daemon
+
+      - name: Audit 16KB ELF alignment, zipalign -P 16, and APK signatures
+        run: |
+          ./scripts/verify-16kb-alignment.sh app/build/outputs/apk/sideloadApi28/release/app-sideloadApi28-release.apk
+          ./scripts/verify-16kb-alignment.sh app/build/outputs/apk/modernApi35/release/app-modernApi35-release.apk
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --print-certs app/build/outputs/apk/sideloadApi28/release/app-sideloadApi28-release.apk
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --print-certs app/build/outputs/apk/modernApi35/release/app-modernApi35-release.apk
+
+      - name: Stage release assets & SHA256SUMS.txt
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist/release
+          cp app/build/outputs/apk/sideloadApi28/release/app-sideloadApi28-release.apk "dist/release/yonux-${TAG}-sideloadApi28-release.apk"
+          cp app/build/outputs/apk/modernApi35/release/app-modernApi35-release.apk "dist/release/yonux-${TAG}-modernApi35-release.apk"
+          cp dist/packs/*.tar.zst dist/packs/*.sig dist/packs/index.json app/src/main/assets/bootstrap/pubkey.hex dist/release/
+          (cd dist/release && sha256sum yonux-*.apk *.tar.zst *.sig index.json pubkey.hex > SHA256SUMS.txt)
+          ls -lh dist/release
+
+      - name: Publish GitHub Release with dual-flavor APKs & signed packs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          cat > /tmp/release_notes.md <<'NOTES_EOF'
+          ## Yonux (`io.yonuxos`) — Dual-Flavor APK + Signed Runtime Packs
+
+          Automated verified build of Yonux (`io.yonuxos`):
+          - `sideloadApi28` (**Recommended**, `targetSdk = 28`) & `modernApi35` (`targetSdk = 35`) Release APKs — 16 KB ELF aligned & `zipalign -P 16` verified
+          - Bundled Ed25519-signed relocated `termux-pacman` bootstrap (`0` stale `/data/data/com.termux` refs)
+          - 4 Ed25519-signed on-demand packs: `pack-glibc-arm64`, `pack-gpu-turnip-zink-arm64`, `pack-box64-arm64`, `driver-turnip-adrenotools-bionic`
+          - `index.json`, `pubkey.hex`, and `SHA256SUMS.txt`
+          NOTES_EOF
+          gh release delete "${TAG}" --yes >/dev/null 2>&1 || true
+          gh release create "${TAG}" \
+            --target "${GITHUB_SHA}" \
+            --title "Yonux ${TAG} (io.yonuxos) — Dual-Flavor APK + Signed Runtime Packs" \
+            --notes-file /tmp/release_notes.md \
+            dist/release/*

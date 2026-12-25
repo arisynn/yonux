@@ -10,14 +10,19 @@ jobs:
   rust-and-shims:
     name: Rust Core & Pure C Shims (16KB ELF Audit)
     runs-on: ubuntu-24.04
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native cross-compilation toolchain
+      - name: Install native cross-compilation toolchain & NDK r28
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils zstd patchelf
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;28.0.13004108"
 
       - name: Setup Rust toolchain (host + aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
@@ -28,7 +33,9 @@ jobs:
         run: cargo test --manifest-path rust-core/Cargo.toml --workspace
 
       - name: Run pure-C shim host tests & ARM64 16KB ELF alignment audit
-        run: ./scripts/test-native-shims.sh
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/28.0.13004108"
+          ./scripts/test-native-shims.sh
 
   android-apk-and-16kb:
     name: Android Dual-Flavor Build & 16KB Audit
@@ -53,8 +60,8 @@ jobs:
 
       - name: Install Android NDK r28 & CMake 3.22.1
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.0.13004108" "cmake;3.22.1"
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.0.13004108" "cmake;3.22.1"
           sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
 
       - name: Cross-compile rust-core for Android arm64-v8a

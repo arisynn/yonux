@@ -190,7 +190,9 @@ FAKEROOT_STATE_FILE="${TEST_DIR}/fakeroot.state" \
   "${TEST_DIR}/test_fakeroot" "${TEST_DIR}/fakefile.txt"
 
 echo "=== Cross-compiling Bionic ARM64 shims (NDK r28, 16KB aligned) ==="
-NDK_CLANG="/opt/android-sdk/ndk/28.0.13004108/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
+NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/28.0.13004108}"
+NDK_CLANG="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
 mkdir -p \
   "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build" \
   "${ROOT_DIR}/runtime-builder/glibc-compat-preload/build" \
