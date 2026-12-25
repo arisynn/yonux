@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Yonux</string>
+    <string name="notif_channel_name">Yonux Runtime</string>
+    <string name="notif_channel_desc">Persistent PTY terminal sessions and on-demand X11 engine</string>
+    <string name="shortcut_failsafe_short">Failsafe Shell</string>
+    <string name="shortcut_failsafe_long">Yonux Failsafe Shell</string>
+    <string name="doc_root_title">Yonux</string>
+    <string name="doc_root_summary">$HOME &amp; $PREFIX</string>
+</resources>

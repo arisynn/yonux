@@ -1,0 +1,4 @@
+-keep class io.yonuxos.runtime.PackManagerBridge { *; }
+-keep class io.yonuxos.shell2000.AdbTlsBridge { *; }
+-keep class io.yonuxos.shell2000.TermShellBinderServer { *; }
+-keep class io.yonuxos.ipc.** { *; }

@@ -1,0 +1,43 @@
+[workspace]
+members = [
+    "crates/packmgr",
+    "crates/termctl",
+    "crates/adb-tls",
+    "crates/jni-bridge",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+packmgr = { path = "crates/packmgr" }
+adb-tls = { path = "crates/adb-tls" }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+hkdf = "0.12"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+zstd = { version = "0.13", default-features = false }
+xz2 = { version = "0.1", features = ["static"] }
+tar = "0.4"
+goblin = { version = "0.9", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
+libc = "0.2"
+spake2 = "0.4"
+aes-gcm = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+jni = "0.21"
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

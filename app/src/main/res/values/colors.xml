@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="yonux_obsidian">#0D1117</color>
+    <color name="yonux_surface">#161B22</color>
+    <color name="yonux_emerald">#00E5A3</color>
+    <color name="yonux_emerald_dim">#00A878</color>
+    <color name="yonux_text">#E6EDF3</color>
+    <color name="yonux_text_muted">#8B949E</color>
+</resources>

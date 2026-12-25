@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        android:maxSdkVersion="99" />
+
+    <application
+        android:name="io.yonuxos.YonuxApplication"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Yonux"
+        tools:replace="android:name,android:label,android:icon,android:roundIcon,android:theme,android:allowBackup">
+
+        <activity
+            android:name="io.yonuxos.ui.tui.MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity>
+
+        <service
+            android:name="io.yonuxos.service.TerminalForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Interactive native Linux terminal PTY sessions and on-demand X11 control plane" />
+        </service>
+
+        <!-- Dedicated lazy-loaded process: 0 MB RAM and 0 GPU contexts while in pure TUI mode -->
+        <service
+            android:name="io.yonuxos.x11.X11EngineService"
+            android:exported="false"
+            android:process=":x11" />
+
+        <!-- Isolate real Termux:X11 Xorg components inside :x11 and suppress duplicate launcher icon -->
+        <activity
+            android:name="com.termux.x11.MainActivity"
+            android:process=":x11"
+            android:label="Yonux X11"
+            android:exported="true"
+            tools:replace="android:process,android:label">
+            <intent-filter tools:node="remove">
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter tools:node="remove">
+                <category android:name="android.intent.category.SECONDARY_HOME" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name="com.termux.x11.MainActivity$MainActivityTagged"
+            android:process=":x11"
+            tools:replace="android:process" />
+        <activity
+            android:name="com.termux.x11.LoriePreferences"
+            android:process=":x11"
+            tools:replace="android:process" />
+        <receiver
+            android:name="com.termux.x11.LoriePreferences$Receiver"
+            android:process=":x11"
+            tools:replace="android:process" />
+        <receiver
+            android:name="com.termux.x11.LorieApp$Receiver"
+            android:process=":x11"
+            tools:replace="android:process" />
+
+        <!-- SAF DocumentsProvider exposing $HOME and $PREFIX in Android Files app -->
+        <provider
+            android:name="io.yonuxos.storage.TerminalDocumentsProvider"
+            android:authorities="io.yonuxos.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+
+        <!-- Internal ContentProvider receiving IBinder from UID 2000 app_process daemon -->
+        <provider
+            android:name="io.yonuxos.shell2000.Shell2000BinderProvider"
+            android:authorities="io.yonuxos.shell2000.binder"
+            android:exported="true" />
+
+    </application>
+</manifest>

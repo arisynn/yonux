@@ -1,0 +1,373 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+HOST_TERMCTL="${ROOT_DIR}/rust-core/target/release/termctl"
+ARM64_TERMCTL="${ROOT_DIR}/rust-core/target/aarch64-linux-android/release/termctl"
+SECRETS_DIR="${ROOT_DIR}/secrets"
+PUBKEY_FILE="${SECRETS_DIR}/yonux_pack_pubkey.hex"
+SECRET_FILE="${SECRETS_DIR}/yonux_pack_secret.key"
+BOOTSTRAP_OUT="${ROOT_DIR}/app/src/main/assets/bootstrap"
+PACKS_OUT="${ROOT_DIR}/dist/packs"
+CACHE_DIR="/tmp/yonux_pack_cache"
+WORK_DIR="$(mktemp -d /tmp/yonux_pack_work.XXXXXX)"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+
+mkdir -p "${CACHE_DIR}" "${SECRETS_DIR}" "${BOOTSTRAP_OUT}" "${PACKS_OUT}"
+
+if [[ ! -x "${HOST_TERMCTL}" || ! -x "${ARM64_TERMCTL}" ]]; then
+  echo "ERROR: Build rust-core first (./scripts/build-rust-android.sh)" >&2
+  exit 1
+fi
+
+if [[ ! -f "${PUBKEY_FILE}" || ! -f "${SECRET_FILE}" ]]; then
+  "${HOST_TERMCTL}" pack-ctl keygen "${PUBKEY_FILE}" "${SECRET_FILE}"
+fi
+
+echo "=== Step 1: Downloading termux-pacman bootstrap & repo indexes ==="
+BOOT_ZIP="${CACHE_DIR}/bootstrap-aarch64.zip"
+if [[ ! -f "${BOOT_ZIP}" ]]; then
+  curl -fsSL --retry 3 -o "${BOOT_ZIP}" \
+    "https://github.com/termux-pacman/termux-packages/releases/download/bootstrap-2026.12.20-r1%2Bpacman.android-7/bootstrap-aarch64.zip"
+fi
+
+for repo in main x11 gpkg; do
+  IDX="${CACHE_DIR}/${repo}.json"
+  if [[ ! -f "${IDX}" ]]; then
+    curl -fsSL --retry 3 -o "${IDX}" "https://sync.termux-pacman.dev/${repo}/aarch64/${repo}.json"
+  fi
+done
+
+echo "=== Step 2: Building REAL relocated bootstrap-tui-bionic.tar.zst ==="
+BOOT_STAGE="${WORK_DIR}/bootstrap_usr"
+mkdir -p "${BOOT_STAGE}"
+
+python3 - "${BOOT_ZIP}" "${BOOT_STAGE}" <<'PYEOF'
+import os, stat, sys, zipfile
+zip_path, dest = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zip_path, "r") as zf:
+    for info in zf.infolist():
+        name = info.filename
+        if name == "SYMLINKS.txt":
+            continue
+        target = os.path.join(dest, name)
+        if info.is_dir():
+            os.makedirs(target, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with zf.open(info, "r") as src, open(target, "wb") as dst:
+            dst.write(src.read())
+        mode = (info.external_attr >> 16) & 0o7777
+        if mode == 0:
+            mode = 0o755 if name.startswith(("bin/", "libexec/")) else 0o644
+        os.chmod(target, mode)
+
+    # Materialize SYMLINKS.txt ("target←linkpath") with io.yonuxos relocation
+    if "SYMLINKS.txt" in zf.namelist():
+        raw = zf.read("SYMLINKS.txt").decode("utf-8")
+        count = 0
+        for line in raw.splitlines():
+            if not line or "←" not in line:
+                continue
+            link_target, link_rel = line.split("←", 1)
+            link_target = link_target.replace("/data/data/com.termux", "/data/data/io.yonuxos")
+            link_path = os.path.join(dest, link_rel)
+            if link_target.startswith("/data/data/io.yonuxos/files/usr/"):
+                rel_inside = link_target[len("/data/data/io.yonuxos/files/usr/"):]
+                target_on_disk = os.path.join(dest, rel_inside)
+                link_target = os.path.relpath(target_on_disk, os.path.dirname(link_path))
+            os.makedirs(os.path.dirname(link_path), exist_ok=True)
+            if os.path.lexists(link_path):
+                os.unlink(link_path)
+            os.symlink(link_target, link_path)
+            count += 1
+        print(f"Materialized {count} symlinks from SYMLINKS.txt")
+PYEOF
+
+# Install patchelf from termux-pacman main repo
+python3 - "${CACHE_DIR}" "${BOOT_STAGE}" "${HOST_TERMCTL}" <<'PYEOF'
+import hashlib, json, os, subprocess, sys, urllib.request
+cache, dest, termctl = sys.argv[1], sys.argv[2], sys.argv[3]
+idx = json.loads(open(os.path.join(cache, "main.json")).read())
+entry = idx["patchelf"]
+fn = entry["FILENAME"]
+pkg_path = os.path.join(cache, fn)
+if not os.path.exists(pkg_path):
+    url = f"https://sync.termux-pacman.dev/main/aarch64/{fn}"
+    print(f"Downloading main/patchelf -> {fn}")
+    urllib.request.urlretrieve(url, pkg_path)
+actual = hashlib.sha256(open(pkg_path, "rb").read()).hexdigest()
+assert actual.lower() == entry["SHA256SUM"].lower(), f"SHA256 mismatch for {fn}"
+subprocess.check_call([termctl, "extract-pkg", pkg_path, dest])
+PYEOF
+
+echo "=== Relocating bootstrap tree (/data/data/com.termux -> /data/data/io.yonuxos) ==="
+"${HOST_TERMCTL}" relocate "${BOOT_STAGE}"
+
+# Inject Yonux binaries, shims, and branded configuration
+mkdir -p "${BOOT_STAGE}/bin" "${BOOT_STAGE}/lib" "${BOOT_STAGE}/etc/pacman.d" \
+         "${BOOT_STAGE}/glibc/etc" "${BOOT_STAGE}/tmp/.X11-unix" "${BOOT_STAGE}/tmp/runtime" \
+         "${BOOT_STAGE}/var/cache/yonux-pkg"
+
+cp -f "${ARM64_TERMCTL}" "${BOOT_STAGE}/bin/termctl"
+chmod 0755 "${BOOT_STAGE}/bin/termctl"
+for alias_name in yonuxctl yonux-pkg x11-start x11-stop pack-ctl gpu-driver perf-run grun run-x64 fake-root as-shell fix-phantom-killer; do
+  ln -sf termctl "${BOOT_STAGE}/bin/${alias_name}"
+done
+
+cp -f "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build/libtermux_exec.so" "${BOOT_STAGE}/lib/libtermux_exec.so"
+cp -f "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build/libandroid-shmem.so" "${BOOT_STAGE}/lib/libandroid-shmem.so"
+chmod 0755 "${BOOT_STAGE}/lib/libtermux_exec.so" "${BOOT_STAGE}/lib/libandroid-shmem.so"
+
+cp -f "${ROOT_DIR}/runtime-builder/bionic-bootstrap/pacman.conf" "${BOOT_STAGE}/etc/pacman.conf"
+cp -f "${PUBKEY_FILE}" "${BOOT_STAGE}/etc/pack_pubkey.hex"
+
+cat > "${BOOT_STAGE}/etc/pacman.d/mirrorlist" <<'EOF'
+Server = https://sync.termux-pacman.dev/$repo/$arch
+EOF
+cat > "${BOOT_STAGE}/etc/pacman.d/mirrorlist-glibc" <<'EOF'
+Server = https://sync.termux-pacman.dev/gpkg/$arch
+EOF
+
+cat > "${BOOT_STAGE}/etc/resolv.conf" <<'EOF'
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+EOF
+
+cat > "${BOOT_STAGE}/etc/profile" <<'EOF'
+# Yonux shell profile (io.yonuxos — exact 31-byte prefix)
+export PREFIX="/data/data/io.yonuxos/files/usr"
+export GLIBC_PREFIX="${PREFIX}/glibc"
+export HOME="/data/data/io.yonuxos/files/home"
+export TMPDIR="${PREFIX}/tmp"
+export XDG_RUNTIME_DIR="${TMPDIR}/runtime"
+export PATH="${PREFIX}/bin:${GLIBC_PREFIX}/bin:/system/bin"
+export TERM="xterm-256color"
+export COLORTERM="truecolor"
+export LANG="en_US.UTF-8"
+
+if [ -t 1 ] && [ "${YONUX_FAILSAFE:-0}" != "1" ]; then
+  printf '\033[38;2;0;229;163m'
+  printf ' __   __                      \n'
+  printf ' \\ \\ / /__  _ __  _   ___  __ \n'
+  printf '  \\ V / _ \\| '\''_ \\| | | \\ \\/ / \n'
+  printf '   | | (_) | | | | |_| |>  <  \n'
+  printf '   |_|\\___/|_| |_|\\__,_/_/\\_\\ \n'
+  printf '\033[0m'
+  printf ' Yonux — Native TUI-First Linux + X11 On-Demand (No PRoot / No Root)\n'
+  printf ' Packages: pacman | yonux-pkg   Control: yonuxctl | x11-start | x11-stop\n\n'
+fi
+EOF
+
+cat > "${BOOT_STAGE}/glibc/etc/ld.so.preload" <<'EOF'
+/data/data/io.yonuxos/files/usr/glibc/lib/libglibc_compat.so
+/data/data/io.yonuxos/files/usr/glibc/lib/libandroid-shmem.so
+EOF
+
+echo "=== Asserting ZERO stale /data/data/com.termux references in bootstrap ==="
+python3 - "${BOOT_STAGE}" <<'PYEOF'
+import os, sys
+root = sys.argv[1]
+needle = b"/data/data/com.termux"
+hits = []
+for dp, dn, fns in os.walk(root):
+    for fn in fns:
+        p = os.path.join(dp, fn)
+        if os.path.islink(p):
+            if "/data/data/com.termux" in os.readlink(p):
+                hits.append(("symlink", p, os.readlink(p)))
+        elif os.path.isfile(p):
+            rel = os.path.relpath(p, root)
+            if rel == "bin/termctl":
+                continue
+            if needle in open(p, "rb").read():
+                hits.append(("file", p))
+if hits:
+    print("FAIL stale com.termux refs:", hits[:10], file=sys.stderr)
+    sys.exit(1)
+print("PASS: 0 stale /data/data/com.termux references in all upstream bootstrap files")
+PYEOF
+
+BOOT_ARCHIVE="${BOOTSTRAP_OUT}/bootstrap-tui-bionic.tar.zst"
+BOOT_SIG="${BOOTSTRAP_OUT}/bootstrap-tui-bionic.sig"
+python3 - "${BOOT_STAGE}" <<'PYEOF'
+import os, sys
+root = sys.argv[1]
+prefix = "/data/data/io.yonuxos/files/usr/"
+for dp, dn, fns in os.walk(root):
+    for fn in fns:
+        p = os.path.join(dp, fn)
+        if os.path.islink(p):
+            t = os.readlink(p)
+            if t.startswith(prefix):
+                rel_t = os.path.relpath(os.path.join(root, t[len(prefix):]), dp)
+                os.unlink(p)
+                os.symlink(rel_t, p)
+PYEOF
+tar -C "${BOOT_STAGE}" -cf - . | zstd -19 -T0 -f -o "${BOOT_ARCHIVE}"
+"${HOST_TERMCTL}" pack-ctl sign "${BOOT_ARCHIVE}" "bootstrap-tui-bionic" "2026.12.20-yonux1" "${SECRET_FILE}" "${BOOT_SIG}"
+cp -f "${PUBKEY_FILE}" "${BOOTSTRAP_OUT}/pubkey.hex"
+"${HOST_TERMCTL}" pack-ctl verify "${BOOT_ARCHIVE}" "${BOOT_SIG}" "${PUBKEY_FILE}" --check-16kb
+
+echo "=== Step 3: Building signed on-demand runtime packs in dist/packs/ ==="
+build_gpkg_pack() {
+  local pack_name="$1"
+  local pack_ver="$2"
+  local out_file="${PACKS_OUT}/${pack_name}.tar.zst"
+  local sig_file="${PACKS_OUT}/${pack_name}.sig"
+  shift 2
+  local stage="${WORK_DIR}/stage_${pack_name}"
+  mkdir -p "${stage}"
+
+  python3 - "${CACHE_DIR}" "${stage}" "${HOST_TERMCTL}" "$@" <<'PYEOF'
+import hashlib, json, os, subprocess, sys, urllib.request
+cache, dest, termctl = sys.argv[1], sys.argv[2], sys.argv[3]
+roots = sys.argv[4:]
+skip_pkgs = set()
+if roots and roots[0].startswith("--skip="):
+    skip_pkgs = set(roots[0][7:].split(","))
+    roots = roots[1:]
+
+gpkg = json.loads(open(os.path.join(cache, "gpkg.json")).read())
+
+def strip_ver(d):
+    for sep in ("=", "<", ">", ":"):
+        d = d.split(sep, 1)[0]
+    return d.strip()
+
+def get_deps(entry):
+    d = entry.get("DEPENDS", [])
+    if isinstance(d, str):
+        return [strip_ver(x) for x in d.split() if x.strip()]
+    return [strip_ver(x) for x in d if x.strip()]
+
+order, seen = [], set()
+stack = list(reversed(roots))
+while stack:
+    n = stack.pop()
+    if n in seen or n in skip_pkgs or n not in gpkg:
+        continue
+    seen.add(n)
+    for dep in get_deps(gpkg[n]):
+        if dep not in seen and dep not in skip_pkgs:
+            stack.append(dep)
+    order.append(n)
+
+print(f"Resolved {len(order)} packages: {order}")
+for n in order:
+    e = gpkg[n]
+    fn = e["FILENAME"]
+    pkg_path = os.path.join(cache, fn)
+    if not os.path.exists(pkg_path):
+        url = f"https://sync.termux-pacman.dev/gpkg/aarch64/{fn}"
+        print(f"  Downloading gpkg/{n} ({e['CSIZE']} bytes)...")
+        urllib.request.urlretrieve(url, pkg_path)
+    actual = hashlib.sha256(open(pkg_path, "rb").read()).hexdigest()
+    assert actual.lower() == e["SHA256SUM"].lower(), f"SHA256 mismatch for {fn}: {actual}"
+    subprocess.check_call([termctl, "extract-pkg", pkg_path, dest])
+PYEOF
+
+  # Inject pack-specific shims/configs
+  if [[ "${pack_name}" == "pack-glibc-arm64" ]]; then
+    mkdir -p "${stage}/glibc/lib" "${stage}/glibc/etc"
+    cp -f "${ROOT_DIR}/runtime-builder/glibc-compat-preload/build/libglibc_compat.so" "${stage}/glibc/lib/"
+    cp -f "${ROOT_DIR}/runtime-builder/android-shmem/build/libandroid-shmem.so" "${stage}/glibc/lib/"
+    cp -f "${ROOT_DIR}/runtime-builder/fake-root-shim/build/libfakeroot_state.so" "${stage}/glibc/lib/"
+    cat > "${stage}/glibc/etc/ld.so.preload" <<'EOF'
+/data/data/io.yonuxos/files/usr/glibc/lib/libglibc_compat.so
+/data/data/io.yonuxos/files/usr/glibc/lib/libandroid-shmem.so
+EOF
+    cat > "${stage}/glibc/etc/nsswitch.conf" <<'EOF'
+passwd: files
+group: files
+hosts: files dns
+EOF
+    cat > "${stage}/glibc/etc/glibc-tunables.env" <<'EOF'
+GLIBC_TUNABLES=glibc.pthread.rseq=0
+EOF
+  elif [[ "${pack_name}" == "pack-box64-arm64" ]]; then
+    mkdir -p "${stage}/glibc/etc"
+    cat > "${stage}/glibc/etc/box64.box64rc" <<'EOF'
+# Yonux Box64 ARM_DYNAREC presets
+[default]
+BOX64_DYNAREC_BIGBLOCK=2
+BOX64_DYNAREC_FASTNAN=1
+BOX64_DYNAREC_STRONGMEM=0
+EOF
+  fi
+
+  # Relocate any remaining references and normalize internal absolute symlinks to relative paths
+  "${HOST_TERMCTL}" relocate "${stage}" >/dev/null
+  python3 - "${stage}" <<'PYEOF'
+import os, sys
+root = sys.argv[1]
+prefix = "/data/data/io.yonuxos/files/usr/"
+for dp, dn, fns in os.walk(root):
+    for fn in fns:
+        p = os.path.join(dp, fn)
+        if os.path.islink(p):
+            t = os.readlink(p)
+            if t.startswith(prefix):
+                rel_t = os.path.relpath(os.path.join(root, t[len(prefix):]), dp)
+                os.unlink(p)
+                os.symlink(rel_t, p)
+PYEOF
+  tar -C "${stage}" -cf - . | zstd -19 -T0 -f -o "${out_file}"
+  "${HOST_TERMCTL}" pack-ctl sign "${out_file}" "${pack_name}" "${pack_ver}" "${SECRET_FILE}" "${sig_file}"
+  "${HOST_TERMCTL}" pack-ctl verify "${out_file}" "${sig_file}" "${PUBKEY_FILE}" --check-16kb
+}
+
+build_gpkg_pack "pack-glibc-arm64" "2.44-yonux1" \
+  glibc linux-api-headers-glibc gcc-libs-glibc glibc-runner bash-glibc coreutils-glibc
+
+build_gpkg_pack "pack-gpu-turnip-zink-arm64" "24.2.6-yonux1" \
+  --skip=glibc,linux-api-headers-glibc,gcc-libs-glibc,glibc-runner,bash-glibc,coreutils-glibc \
+  mesa-vulkan-icd-freedreno-glibc mesa-vulkan-icd-swrast-glibc mesa-glibc \
+  vulkan-icd-loader-glibc vulkan-tools-glibc mesa-demos-glibc libx11-glibc
+
+build_gpkg_pack "pack-box64-arm64" "0.4.4-yonux1" \
+  --skip=glibc,linux-api-headers-glibc,gcc-libs-glibc,glibc-runner,bash-glibc,coreutils-glibc \
+  box64-glibc
+
+echo "=== Step 4: Repacking bleeding-edge Banners-Turnip AdrenoTools driver (Bionic) ==="
+TURNIP_ZIP="${CACHE_DIR}/Turnip-v27.0.0-20261225-r2.zip"
+if [[ ! -f "${TURNIP_ZIP}" ]]; then
+  curl -fsSL --retry 3 -o "${TURNIP_ZIP}" \
+    "https://github.com/The412Banner/Banners-Turnip/releases/download/v27.0.0-20261225-r2/Turnip-v27.0.0-20261225-r2.zip"
+fi
+TURNIP_STAGE="${WORK_DIR}/stage_turnip_bionic"
+mkdir -p "${TURNIP_STAGE}"
+python3 - "${TURNIP_ZIP}" "${TURNIP_STAGE}" <<'PYEOF'
+import os, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    zf.extractall(sys.argv[2])
+    print("Turnip AdrenoTools contents:", zf.namelist())
+PYEOF
+for so in "${TURNIP_STAGE}"/*.so; do
+  [[ -f "${so}" ]] || continue
+  "${HOST_TERMCTL}" gpu-driver inspect "${so}"
+done
+TURNIP_OUT="${PACKS_OUT}/driver-turnip-adrenotools-bionic.tar.zst"
+TURNIP_SIG="${PACKS_OUT}/driver-turnip-adrenotools-bionic.sig"
+tar -C "${TURNIP_STAGE}" -cf - . | zstd -19 -T0 -f -o "${TURNIP_OUT}"
+"${HOST_TERMCTL}" pack-ctl sign "${TURNIP_OUT}" "driver-turnip-adrenotools-bionic" "27.0.0-20261225-r2" "${SECRET_FILE}" "${TURNIP_SIG}"
+"${HOST_TERMCTL}" pack-ctl verify "${TURNIP_OUT}" "${TURNIP_SIG}" "${PUBKEY_FILE}" --check-16kb
+
+echo "=== Step 5: Generating dist/packs/index.json ==="
+python3 - "${PACKS_OUT}" <<'PYEOF'
+import json, os, sys
+pdir = sys.argv[1]
+items = []
+for fn in sorted(os.listdir(pdir)):
+    if fn.endswith(".sig"):
+        m = json.loads(open(os.path.join(pdir, fn)).read())
+        m["archive_file"] = fn[:-4] + ".tar.zst"
+        m["sig_file"] = fn
+        items.append(m)
+out = os.path.join(pdir, "index.json")
+open(out, "w").write(json.dumps({"schema_version": 1, "brand": "Yonux", "app_id": "io.yonuxos", "packs": items}, indent=2) + "\n")
+print(f"Wrote {out} with {len(items)} signed packs")
+PYEOF
+
+ls -lh "${BOOTSTRAP_OUT}" "${PACKS_OUT}"

@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEST_DIR="$(mktemp -d /tmp/yonux_shim_tests.XXXXXX)"
+trap 'rm -rf "${TEST_DIR}"' EXIT
+
+echo "=== Compiling pure C shims for host verification ==="
+gcc -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o "${TEST_DIR}/libglibc_compat.so" \
+  "${ROOT_DIR}/runtime-builder/glibc-compat-preload/glibc_compat.c" -ldl
+gcc -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o "${TEST_DIR}/libtermux_exec.so" \
+  "${ROOT_DIR}/runtime-builder/bionic-bootstrap/termux_exec.c" -ldl
+gcc -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o "${TEST_DIR}/libandroid-shmem.so" \
+  "${ROOT_DIR}/runtime-builder/android-shmem/android_shmem.c" -lpthread
+gcc -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -o "${TEST_DIR}/libfakeroot_state.so" \
+  "${ROOT_DIR}/runtime-builder/fake-root-shim/fakeroot_state.c" -ldl
+
+echo "=== Test 1: seccomp-bpf SECCOMP_RET_TRAP -> -ENOSYS (no SIGSYS death) ==="
+cat > "${TEST_DIR}/test_seccomp.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef __NR_close_range
+#define __NR_close_range 436
+#endif
+
+int main(void) {
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_close_range, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {
+        .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+        .filter = filter,
+    };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        perror("PR_SET_NO_NEW_PRIVS");
+        return 2;
+    }
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+        perror("PR_SET_SECCOMP");
+        return 2;
+    }
+    errno = 0;
+    long rc = syscall(__NR_close_range, 100, 101, 0);
+    if (rc == -1 && errno == ENOSYS) {
+        printf("PASS: seccomp trap returned -1 with errno=ENOSYS\n");
+        return 0;
+    }
+    fprintf(stderr, "FAIL: rc=%ld errno=%d\n", rc, errno);
+    return 1;
+}
+EOF
+gcc -O2 -o "${TEST_DIR}/test_seccomp" "${TEST_DIR}/test_seccomp.c"
+LD_PRELOAD="${TEST_DIR}/libglibc_compat.so" "${TEST_DIR}/test_seccomp"
+
+echo "=== Test 2: execve() interceptor (LD_PRELOAD strip, shebang rewrite, EM_X86_64 -> Box64) ==="
+mkdir -p "${TEST_DIR}/prefix/bin" "${TEST_DIR}/prefix/glibc/bin" "${TEST_DIR}/prefix/tmp"
+cat > "${TEST_DIR}/prefix/bin/mock_box64" <<'EOF'
+#!/bin/sh
+echo "MOCK_BOX64_CALLED target=$1 arg2=$2 LD_PRELOAD=[${LD_PRELOAD:-EMPTY}]"
+EOF
+chmod +x "${TEST_DIR}/prefix/bin/mock_box64"
+cp "${TEST_DIR}/prefix/bin/mock_box64" "${TEST_DIR}/prefix/glibc/bin/box64"
+
+# Create a minimal dummy ELF64 with e_machine = EM_X86_64 (62)
+python3 - <<PYEOF
+data = bytearray(64)
+data[0:4] = b"\x7fELF"
+data[4] = 2 # ELF64
+data[5] = 1 # LE
+data[16:18] = (2).to_bytes(2, "little") # ET_EXEC
+data[18:20] = (62).to_bytes(2, "little") # EM_X86_64
+open("${TEST_DIR}/dummy_x64", "wb").write(data)
+PYEOF
+chmod +x "${TEST_DIR}/dummy_x64"
+
+cat > "${TEST_DIR}/test_exec.c" <<'EOF'
+#include <stdio.h>
+#include <unistd.h>
+extern char **environ;
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    char *args[] = { argv[1], "hello-x64", NULL };
+    execve(argv[1], args, environ);
+    perror("execve");
+    return 1;
+}
+EOF
+gcc -O2 -o "${TEST_DIR}/test_exec" "${TEST_DIR}/test_exec.c"
+OUT=$(PREFIX="${TEST_DIR}/prefix" GLIBC_PREFIX="${TEST_DIR}/prefix/glibc" \
+  TERM_FORCE_BOX64_INTERCEPT=1 BOX64_BIN="${TEST_DIR}/prefix/glibc/bin/box64" \
+  LD_PRELOAD="${TEST_DIR}/libglibc_compat.so" \
+  "${TEST_DIR}/test_exec" "${TEST_DIR}/dummy_x64")
+echo "${OUT}"
+[[ "${OUT}" == *"MOCK_BOX64_CALLED"* && "${OUT}" == *"arg2=hello-x64"* && "${OUT}" == *"LD_PRELOAD=[EMPTY]"* ]]
+echo "PASS: EM_X86_64 intercepted to Box64 and LD_PRELOAD stripped"
+
+echo "=== Test 3: libandroid-shmem.so cross-process shmget/shmat/IPC_RMID ==="
+cat > "${TEST_DIR}/test_shmem.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+    key_t key = 0x594f4e;
+    int id = shmget(key, 4096, IPC_CREAT | 0600);
+    if (id < 0) { perror("shmget parent"); return 1; }
+    char *p = shmat(id, NULL, 0);
+    if (p == (void *)-1) { perror("shmat parent"); return 1; }
+    strcpy(p, "YONUX_SHM_OK");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        int cid = shmget(key, 4096, 0600);
+        if (cid < 0) { perror("shmget child"); _exit(2); }
+        char *cp = shmat(cid, NULL, SHM_RDONLY);
+        if (cp == (void *)-1) { perror("shmat child"); _exit(3); }
+        int ok = strcmp(cp, "YONUX_SHM_OK") == 0;
+        shmdt(cp);
+        _exit(ok ? 0 : 4);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    shmdt(p);
+    shmctl(id, IPC_RMID, NULL);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: child status=%d\n", status);
+        return 1;
+    }
+    printf("PASS: libandroid-shmem cross-process IPC ok and cleaned up\n");
+    return 0;
+}
+EOF
+gcc -O2 -o "${TEST_DIR}/test_shmem" "${TEST_DIR}/test_shmem.c"
+TMPDIR="${TEST_DIR}/prefix/tmp" LD_PRELOAD="${TEST_DIR}/libandroid-shmem.so" "${TEST_DIR}/test_shmem"
+
+echo "=== Test 4: libfakeroot_state.so stateful virtual UID 0 persistence ==="
+touch "${TEST_DIR}/fakefile.txt"
+cat > "${TEST_DIR}/test_fakeroot.c" <<'EOF'
+#include <stdio.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    if (getuid() != 0 || geteuid() != 0) {
+        fprintf(stderr, "FAIL: getuid=%d\n", getuid());
+        return 1;
+    }
+    if (chown(argv[1], 0, 0) != 0) { perror("chown"); return 1; }
+    if (chmod(argv[1], 0751) != 0) { perror("chmod"); return 1; }
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct stat st;
+        if (stat(argv[1], &st) != 0) { perror("stat child"); _exit(2); }
+        if (st.st_uid == 0 && st.st_gid == 0 && (st.st_mode & 0777) == 0751) {
+            _exit(0);
+        }
+        fprintf(stderr, "FAIL child: uid=%u gid=%u mode=%o\n", st.st_uid, st.st_gid, st.st_mode & 0777);
+        _exit(3);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 1;
+    printf("PASS: stateful fakeroot persisted uid=0 gid=0 mode=0751 across fork\n");
+    return 0;
+}
+EOF
+gcc -O2 -o "${TEST_DIR}/test_fakeroot" "${TEST_DIR}/test_fakeroot.c"
+FAKEROOT_STATE_FILE="${TEST_DIR}/fakeroot.state" \
+  LD_PRELOAD="${TEST_DIR}/libfakeroot_state.so" \
+  "${TEST_DIR}/test_fakeroot" "${TEST_DIR}/fakefile.txt"
+
+echo "=== Cross-compiling Bionic ARM64 shims (NDK r28, 16KB aligned) ==="
+NDK_CLANG="/opt/android-sdk/ndk/28.0.13004108/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+mkdir -p \
+  "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build" \
+  "${ROOT_DIR}/runtime-builder/glibc-compat-preload/build" \
+  "${ROOT_DIR}/runtime-builder/android-shmem/build" \
+  "${ROOT_DIR}/runtime-builder/fake-root-shim/build"
+
+"${NDK_CLANG}" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 \
+  -o "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build/libtermux_exec.so" \
+  "${ROOT_DIR}/runtime-builder/bionic-bootstrap/termux_exec.c" -ldl
+"${NDK_CLANG}" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 \
+  -o "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build/libandroid-shmem.so" \
+  "${ROOT_DIR}/runtime-builder/android-shmem/android_shmem.c"
+
+echo "=== Cross-compiling Glibc ARM64 shims (aarch64-linux-gnu-gcc, 16KB aligned) ==="
+aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wl,-z,max-page-size=16384 \
+  -o "${ROOT_DIR}/runtime-builder/glibc-compat-preload/build/libglibc_compat.so" \
+  "${ROOT_DIR}/runtime-builder/glibc-compat-preload/glibc_compat.c" -ldl
+aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wl,-z,max-page-size=16384 \
+  -o "${ROOT_DIR}/runtime-builder/android-shmem/build/libandroid-shmem.so" \
+  "${ROOT_DIR}/runtime-builder/android-shmem/android_shmem.c" -lpthread
+aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wl,-z,max-page-size=16384 \
+  -o "${ROOT_DIR}/runtime-builder/fake-root-shim/build/libfakeroot_state.so" \
+  "${ROOT_DIR}/runtime-builder/fake-root-shim/fakeroot_state.c" -ldl
+
+echo "=== Auditing PT_LOAD alignment >= 0x4000 on all 5 ARM64 shims ==="
+for so in \
+  "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build/libtermux_exec.so" \
+  "${ROOT_DIR}/runtime-builder/bionic-bootstrap/build/libandroid-shmem.so" \
+  "${ROOT_DIR}/runtime-builder/glibc-compat-preload/build/libglibc_compat.so" \
+  "${ROOT_DIR}/runtime-builder/android-shmem/build/libandroid-shmem.so" \
+  "${ROOT_DIR}/runtime-builder/fake-root-shim/build/libfakeroot_state.so"; do
+  ALIGNS=$(readelf -lW "${so}" | awk '/LOAD/{print $NF}' | sort -u | tr '\n' ' ')
+  echo "  $(basename "${so}") ($(echo "${so}" | sed "s|${ROOT_DIR}/||")) -> ${ALIGNS}"
+  for a in ${ALIGNS}; do
+    VAL=$((a))
+    if (( VAL < 16384 )); then
+      echo "FAIL: ${so} alignment ${a} < 0x4000" >&2
+      exit 1
+    fi
+  done
+done
+echo "=== ALL NATIVE SHIM TESTS & 5 ARM64 BUILDS PASSED ==="

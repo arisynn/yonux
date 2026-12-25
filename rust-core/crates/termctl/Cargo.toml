@@ -1,0 +1,18 @@
+[package]
+name = "termctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "termctl"
+path = "src/main.rs"
+
+[dependencies]
+packmgr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

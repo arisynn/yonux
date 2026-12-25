@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Yonux" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/yonux_obsidian</item>
+        <item name="android:statusBarColor">@color/yonux_obsidian</item>
+        <item name="android:navigationBarColor">@color/yonux_obsidian</item>
+        <item name="colorPrimary">@color/yonux_emerald</item>
+        <item name="colorOnPrimary">@color/yonux_obsidian</item>
+    </style>
+</resources>

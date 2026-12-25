@@ -1,0 +1,14 @@
+[package]
+name = "adb-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+spake2.workspace = true
+aes-gcm.workspace = true
+sha2.workspace = true
+hkdf.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+thiserror.workspace = true

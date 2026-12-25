@@ -1,0 +1,5 @@
+# Yonux On-Demand PulseAudio config (AAudio sink, auto-exit when idle)
+load-module module-native-protocol-unix socket=/data/data/io.yonuxos/files/usr/tmp/pulse.sock auth-anonymous=1
+load-module module-aaudio-sink
+load-module module-suspend-on-idle timeout=5
+set-default-sink aaudio

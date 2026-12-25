@@ -1,0 +1,35 @@
+# Gradle & Android build outputs
+build/
+.gradle/
+app/build/
+local.properties
+*.apk
+*.aab
+*.idsig
+
+# Keystores & signing secrets
+*.jks
+*.keystore
+*.secret.key
+secrets/
+
+# Rust build artifacts
+rust-core/target/
+
+# Native C build artifacts
+runtime-builder/*/build/
+runtime-builder/*/*.so
+runtime-builder/*/*.o
+tmp/
+.staging_*/
+*.bak
+dist/
+
+# Generated native caches & build outputs
+.cxx/
+*.o
+*.a
+app/src/main/assets/bootstrap/*.tar.zst
+app/src/main/assets/bootstrap/*.sig
+app/src/main/assets/bootstrap/pubkey.hex
+app/src/main/jniLibs/arm64-v8a/libpackmgr_jni.so

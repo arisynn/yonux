@@ -1,0 +1,16 @@
+// Both are bumped by .github/workflows/release.yml
+ext.termuxX11VersionCode = 15
+ext.termuxX11VersionName = {
+    def version = "1.03.01"
+    // A release build has to be named the same whenever and wherever it is built
+    if ('git log -1 --format=%s'.execute().text.startsWith('chore(release): '))
+        return version
+    def commit = 'git rev-parse --verify --short HEAD'.execute().text.trim()
+    "${version}-${commit.length() == 1 ? "nongit" : commit}-${(new Date()).format("dd.MM.yy")}"
+}()
+
+// Single source of truth for the NDK version. Anything building :lorie (this repo's own
+// lorie-app, or a host app integrating it) should read this instead of letting AGP pick its
+// own default, otherwise :lorie's CMake config differs between them and its native code gets
+// compiled twice.
+ext.termuxX11NdkVersion = "29.0.14206865"
